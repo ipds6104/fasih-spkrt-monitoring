@@ -1,0 +1,22 @@
+# Secrets & runtime state (NEVER commit)
+config.json
+cookie.txt
+cookiejar.txt
+.cookie_hash
+last_sync.json
+sync.log
+.env
+.env.*
+!.env.example
+oauth_credentials.json
+service_account.json
+*.pem
+*.key
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/

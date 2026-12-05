@@ -1,0 +1,21 @@
+{
+  "spreadsheet_id": "YOUR_TARGET_SPREADSHEET_ID",
+  "alokasi_spreadsheet_id": "YOUR_ALOKASI_SPREADSHEET_ID",
+  "alokasi_kab_tabs": ["TAB_1", "TAB_2"],
+  "alokasi_range": "A2:V150",
+  "survey_id": "YOUR_FASIH_SURVEY_UUID",
+  "survey_period_id": "YOUR_FASIH_SURVEY_PERIOD_UUID",
+  "role_pencacah_id": "YOUR_FASIH_ROLE_PENCACAH_UUID",
+  "role_pengawas_id": "YOUR_FASIH_ROLE_PENGAWAS_UUID",
+  "total_region_code": "ALL",
+  "total_region_label": "TOTAL SEMUA WILAYAH",
+  "monitoring_title": "MONITORING PROGRES FASIH-SM - LEVEL PETUGAS & SUB-SLS",
+  "mode": "direct",
+  "proxy_host": "",
+  "proxy_port": 443,
+  "page_delay_seconds": 2.8,
+  "schedule_start": "2026-12-05",
+  "schedule_end": "2026-12-14",
+  "target_date_start": "2026-12-05",
+  "target_date_end": "2026-12-12"
+}

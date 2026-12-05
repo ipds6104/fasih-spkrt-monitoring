@@ -1,0 +1,13 @@
+[Unit]
+Description=FASIH VPKRT27-P Headless Daily Sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=YOUR_LINUX_USER
+WorkingDirectory=/path/to/fasih-spkrt-monitoring
+ExecStart=/usr/bin/python3 /path/to/fasih-spkrt-monitoring/sync_headless.py --if-needed
+StandardOutput=append:/path/to/fasih-spkrt-monitoring/sync.log
+StandardError=append:/path/to/fasih-spkrt-monitoring/sync.log
+Environment=PYTHONUNBUFFERED=1
