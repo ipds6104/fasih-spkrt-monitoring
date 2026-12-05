@@ -2,7 +2,7 @@
 Description=Keep FASIH VPKRT27-P Session Warm Every 2 Hours
 
 [Timer]
-OnCalendar=2026-12-05..14 00,02,04,06,08,10,12,14,16,18,20,22:00:00
+OnCalendar=2026-12-05..14 00,02,04,06,08,10,12,14,16,18,20,22:05:00
 Persistent=false
 Unit=fasih-spkrt-keepalive.service
 

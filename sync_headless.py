@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -19,6 +20,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_COOKIE_FILE = os.path.join(BASE_DIR, "cookie.txt")
 COOKIE_JAR = os.path.join(BASE_DIR, "cookiejar.txt")
 COOKIE_HASH_FILE = os.path.join(BASE_DIR, ".cookie_hash")
+VPN_STATE_FILE = os.path.join(BASE_DIR, ".vpn_state")
 
 
 def _get_raw_cookie_string():
@@ -101,6 +103,20 @@ def check_proxy_tcp(mode, host, port, timeout=5):
         raise ConnectionError(f"{label} unreachable ({e})")
 
 
+def check_proxy_tls(mode, host, port, timeout=8):
+    """Perform a lightweight TLS handshake through the VPN tunnel without hitting any FASIH API endpoint."""
+    ctx = ssl._create_unverified_context()
+    try:
+        t0 = time.time()
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname="fasih-sm.bps.go.id") as ssock:
+                ms = round((time.time() - t0) * 1000)
+                return ssock.version() or "TLS", ms
+    except OSError as e:
+        label = "fasih-sm.bps.go.id (VPN)" if mode == "direct" else f"VPN tunnel via {host}:{port}"
+        raise ConnectionError(f"{label} TLS handshake failed ({e})")
+
+
 def curl_post_json(cfg, endpoint, payload, conn, timeout=25):
     ensure_cookie_jar()
     mode, host, port = conn
@@ -139,13 +155,15 @@ def curl_post_json(cfg, endpoint, payload, conn, timeout=25):
         ]
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if res.returncode != 0:
-            if res.returncode in (6, 7, 28, 35, 52, 56) and net_idx < len(net_backoffs):
-                wait_s = net_backoffs[net_idx]
-                net_idx += 1
-                print(f"[!] Transient curl error {res.returncode}, retrying in {wait_s}s...", flush=True)
-                time.sleep(wait_s)
-                continue
-            raise RuntimeError(f"VPN/Portproxy connection failed (curl exit {res.returncode}): {res.stderr.strip()}")
+            if res.returncode in (6, 7, 28, 35, 52, 56):
+                if net_idx < len(net_backoffs):
+                    wait_s = net_backoffs[net_idx]
+                    net_idx += 1
+                    print(f"[!] Transient curl error {res.returncode}, retrying in {wait_s}s...", flush=True)
+                    time.sleep(wait_s)
+                    continue
+                raise ConnectionError(f"VPN/Portproxy connection failed (curl exit {res.returncode}): {res.stderr.strip()}")
+            raise RuntimeError(f"Curl failed (exit {res.returncode}): {res.stderr.strip()}")
 
         out = res.stdout
         if "\n__HTTP_CODE__:" not in out:
@@ -192,6 +210,32 @@ def fetch_aggregation(cfg, conn):
         },
         conn=conn,
     )
+
+
+def run_vpn_ping(conn, force=False):
+    """Send 1 lightweight TLS handshake through GlobalProtect/VPN every ~10m to prevent tunnel inactivity logout."""
+    cfg = sheet_writer.load_config()
+    today_str = sheet_writer.now_wib().strftime("%Y-%m-%d")
+    if not force and not (cfg["schedule_start"] <= today_str <= cfg["schedule_end"]):
+        return
+    prev_state = open(VPN_STATE_FILE, "r", encoding="utf-8").read().strip() if os.path.exists(VPN_STATE_FILE) else ""
+    ts_str = sheet_writer.now_wib().strftime("%Y-%m-%d %H:%M:%S WIB")
+    try:
+        proto, ms = check_proxy_tls(*conn)
+        if prev_state != "UP":
+            with open(VPN_STATE_FILE, "w", encoding="utf-8") as vf:
+                vf.write("UP")
+            print(f"[vpn-ping] {ts_str} | UP ({proto}, {ms}ms)", flush=True)
+            if prev_state == "DOWN":
+                sheet_writer.send_discord_alert("VPN_TUNNEL_RECOVERED", f"Waktu: `{ts_str}`\nKoneksi VPN (`{proto}`, `{ms}ms`) sudah kembali aktif.")
+        else:
+            print(f"[vpn-ping] {ts_str} | OK ({proto}, {ms}ms)", flush=True)
+    except Exception as e:
+        if prev_state != "DOWN":
+            with open(VPN_STATE_FILE, "w", encoding="utf-8") as vf:
+                vf.write("DOWN")
+            sheet_writer.send_discord_alert("VPN_TUNNEL_DOWN", f"Waktu: `{ts_str}`\nDetail: `{str(e)[:250]}`\nPeriksa GlobalProtect/Tailscale di PC Windows.")
+        print(f"[vpn-ping] {ts_str} | DOWN ({e})", flush=True)
 
 
 def run_keepalive(conn, force=False):
@@ -318,6 +362,7 @@ def main():
     parser.add_argument("--force", action="store_true", help="Run even outside schedule window")
     parser.add_argument("--if-needed", action="store_true", help="Skip if already synced OK_FULL today (WIB)")
     parser.add_argument("--keepalive", action="store_true", help="Send 1 lightweight ping to refresh session cookies")
+    parser.add_argument("--vpn-ping", action="store_true", help="Send 1 lightweight TLS handshake to keep VPN tunnel active (0 API quota)")
     parser.add_argument("--direct", action="store_true", help="Connect directly to fasih-sm.bps.go.id (1-PC mode with VPN)")
     parser.add_argument("--proxy-host", default=None, help="Override portproxy IP (2-PC relay mode)")
     parser.add_argument("--proxy-port", type=int, default=None, help="Override portproxy port (default 8889)")
@@ -326,7 +371,9 @@ def main():
     cfg = sheet_writer.load_config()
     conn = resolve_connection_target(cfg, cli_direct=args.direct, cli_host=args.proxy_host, cli_port=args.proxy_port)
 
-    if args.keepalive:
+    if args.vpn_ping:
+        run_vpn_ping(conn, force=args.force)
+    elif args.keepalive:
         run_keepalive(conn, force=args.force)
     else:
         run_sync(conn, force=args.force, if_needed=args.if_needed)

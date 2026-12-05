@@ -1,0 +1,12 @@
+[Unit]
+Description=FASIH VPKRT27-P Lightweight VPN Tunnel Ping (0 API Quota)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=YOUR_LINUX_USER
+WorkingDirectory=/path/to/fasih-spkrt-monitoring
+ExecStart=/usr/bin/python3 /path/to/fasih-spkrt-monitoring/sync_headless.py --vpn-ping
+StandardOutput=append:/path/to/fasih-spkrt-monitoring/vpn_ping.log
+StandardError=append:/path/to/fasih-spkrt-monitoring/vpn_ping.log
+Environment=PYTHONUNBUFFERED=1

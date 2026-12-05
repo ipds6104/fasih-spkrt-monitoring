@@ -49,9 +49,10 @@ Dirancang sebagai **upstream repository** yang fleksibel dan portabel:
 ├── setup_sheet.py                      # Bootstrap otomatis 6 tab, formula, format & conditional formatting
 └── deploy/
     ├── systemd/                        # Unit service & timer Linux (24/7)
-    └── windows/
-        ├── register_windows_tasks.ps1  # Task Scheduler otomatis untuk Mode 1 PC Windows
-        └── setup_portproxy.ps1         # Portproxy VPN Relay untuk Mode 2 PC (opsional)
+    ├── windows/
+    │   ├── harden_windows_vpn.ps1      # Anti-sleep, NIC power saving off & Tailscale unattended
+    │   ├── register_windows_tasks.ps1  # Task Scheduler otomatis untuk Mode 1 PC Windows
+    │   └── setup_portproxy.ps1         # Portproxy VPN Relay untuk Mode 2 PC (opsional)
 ```
 
 ---
@@ -191,12 +192,13 @@ Setiap Google Sheet memiliki ID pada bagian tengah URL-nya:
 
 ## Panduan Setup — Mode B: 2 PC (Server Linux 24/7 + PC Windows VPN Relay)
 
-1. **Di PC Windows (yang terkoneksi VPN BPS & Tailscale):**
+1. **Di PC Windows (yang terkoneksi VPN BPS / GlobalProtect & Tailscale):**
    Jalankan PowerShell **Run as Administrator**:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\deploy\windows\setup_portproxy.ps1 -TailscaleIP <IP_TAILSCALE_WINDOWS> -ListenPort 8889
+   powershell -ExecutionPolicy Bypass -File .\deploy\windows\harden_windows_vpn.ps1
    ```
-   *(Tidak ada file Python, cookie, atau ekstensi browser yang perlu ditaruh di PC Windows).*
+   *(Tidak ada file Python, cookie, atau ekstensi browser yang perlu ditaruh di PC Windows; `harden_windows_vpn.ps1` mematikan Sleep AC, Power Management Wi-Fi/Ethernet, dan mengaktifkan mode unattended Tailscale).*
 
 2. **Di Server Linux 24/7:**
    - Set di `.env`:
@@ -223,6 +225,7 @@ python3 sync_headless.py --force                    # Tarik penuh paksa (mengaba
 python3 sync_headless.py --if-needed                # Tarik hanya jika hari ini belum OK_FULL
 python3 sync_headless.py --direct --force           # Paksa koneksi langsung (Mode 1 PC)
 python3 sync_headless.py --keepalive                # Ping 1x untuk menyegarkan cookie sesi
+python3 sync_headless.py --vpn-ping                 # TLS handshake ringan tiap 10m agar VPN tidak idle (0 kuota API)
 ```
 
 ---

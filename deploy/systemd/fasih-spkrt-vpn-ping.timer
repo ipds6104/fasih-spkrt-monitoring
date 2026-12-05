@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep VPN Tunnel Warm Every 10 Minutes (0 API Quota)
+
+[Timer]
+OnCalendar=2026-12-05..14 *:0/10:00
+Persistent=false
+Unit=fasih-spkrt-vpn-ping.service
+
+[Install]
+WantedBy=timers.target

@@ -3,8 +3,10 @@ config.json
 cookie.txt
 cookiejar.txt
 .cookie_hash
+.vpn_state
 last_sync.json
 sync.log
+vpn_ping.log
 .env
 .env.*
 !.env.example
