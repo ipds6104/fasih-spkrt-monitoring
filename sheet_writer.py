@@ -329,6 +329,40 @@ def ensure_dynamic_status_columns_all_tabs(spreadsheet_id, token, extra_cols):
     if fmt_reqs:
         sheets_request("POST", f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}:batchUpdate", token, {"requests": fmt_reqs})
 
+    # If "COMPLETED BY Pengawas" appeared dynamically, ensure "% Approved Pengawas" counts APPROVED + COMPLETED BY Pengawas
+    if "COMPLETED BY Pengawas" in extra_cols:
+        comp_offset = extra_cols.index("COMPLETED BY Pengawas")
+        mon_comp_col = col_index_to_letter(27 + comp_offset)
+        kab_comp_col = col_index_to_letter(18 + comp_offset)
+        pet_comp_col = col_index_to_letter(19 + comp_offset)
+        if "Monitoring_SubSLS" in sheet_ids:
+            sheets_request(
+                "PUT",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{urllib.parse.quote('Monitoring_SubSLS!R2')}?valueInputOption=USER_ENTERED",
+                token,
+                {"values": [[f'=ARRAYFORMULA(IF(A2:A="","",IFERROR((V2:V+{mon_comp_col}2:{mon_comp_col})/O2:O,0)))']]},
+            )
+        if "Rekap_KabKota" in sheet_ids:
+            sheets_request(
+                "PUT",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{urllib.parse.quote('Rekap_KabKota!I5')}?valueInputOption=USER_ENTERED",
+                token,
+                {"values": [[f'=ARRAYFORMULA(IF(A5:A18="","",IFERROR((SUMIF(Monitoring_SubSLS!$B$2:$B,A5:A18,Monitoring_SubSLS!$V$2:$V)+SUMIF(Monitoring_SubSLS!$B$2:$B,A5:A18,Monitoring_SubSLS!${mon_comp_col}$2:${mon_comp_col}))/F5:F18,0)))']]},
+            )
+            sheets_request(
+                "PUT",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{urllib.parse.quote('Rekap_KabKota!I19')}?valueInputOption=USER_ENTERED",
+                token,
+                {"values": [[f'=IFERROR((M19+{kab_comp_col}19)/F19,0)']]},
+            )
+        if "Rekap_Petugas" in sheet_ids:
+            sheets_request(
+                "PUT",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{urllib.parse.quote('Rekap_Petugas!J2')}?valueInputOption=USER_ENTERED",
+                token,
+                {"values": [[f'=ARRAYFORMULA(IF(A2:A="","",IFERROR((N2:N+{pet_comp_col}2:{pet_comp_col})/G2:G,0)))']]},
+            )
+
 
 def write_sync_log(spreadsheet_id, token, timestamp_str, source, total_users, total_rows, total_agg, status):
     rng = urllib.parse.quote("Sync_Log!A:F")

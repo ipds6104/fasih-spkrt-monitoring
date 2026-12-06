@@ -253,6 +253,82 @@ def run_keepalive(conn, force=False):
         print(f"[keepalive] Note ({sheet_writer.now_wib().strftime('%H:%M:%S WIB')}): {e}", flush=True)
 
 
+def fetch_role_query(cfg, conn, page_delay, search_str="", by_uid=None, target_total=None):
+    """Fetch up to 1,000 users (pages 0..99) for a given search filter."""
+    page_size = 10
+    collected = []
+    r0 = curl_post_json(
+        cfg,
+        "/app/api/analytic/api/v1/user-progress/progress-users-by-role",
+        {
+            "surveyPeriodId": cfg["survey_period_id"],
+            "surveyRoleId": cfg["role_pencacah_id"],
+            "size": page_size,
+            "page": 0,
+            "search": search_str,
+            "target": "TARGET_ONLY",
+            "region": {f"region{i}Id": None for i in range(1, 11)},
+            "regionSummaryLevel": 6,
+        },
+        conn=conn,
+    )
+    first_resp = r0.get("data") or {}
+    if not r0.get("success") or not isinstance(first_resp, dict):
+        raise RuntimeError(f"Failed fetching page 0 (search={search_str!r}): {r0}")
+
+    c0 = first_resp.get("content") or []
+    query_total = int(first_resp.get("totalElements") or len(c0))
+    is_last = bool(first_resp.get("last"))
+    collected.extend(c0)
+    if by_uid is not None:
+        for u in c0:
+            by_uid[u["userId"]] = u
+
+    label = f"search={search_str!r}" if search_str else "all"
+    print(f"[+] Page 0 ({label}): {len(collected)}/{query_total}", flush=True)
+
+    hit_window_cap = False
+    page = 1
+    while not is_last and len(collected) < query_total:
+        if target_total and by_uid is not None and len(by_uid) >= target_total:
+            break
+        time.sleep(page_delay)
+        resp = curl_post_json(
+            cfg,
+            "/app/api/analytic/api/v1/user-progress/progress-users-by-role",
+            {
+                "surveyPeriodId": cfg["survey_period_id"],
+                "surveyRoleId": cfg["role_pencacah_id"],
+                "size": page_size,
+                "page": page,
+                "search": search_str,
+                "target": "TARGET_ONLY",
+                "region": {f"region{i}Id": None for i in range(1, 11)},
+                "regionSummaryLevel": 6,
+            },
+            conn=conn,
+        )
+        d = resp.get("data") or {}
+        content = d.get("content") or []
+        if not content:
+            if page >= 100 and query_total > 1000:
+                hit_window_cap = True
+                print(f"[!] API 1,000-row window cap reached at page {page} ({len(collected)}/{query_total}); switching to search partition...", flush=True)
+                break
+            raise RuntimeError(f"Empty page {page} (search={search_str!r}) before reaching totalElements ({len(collected)}/{query_total})")
+        collected.extend(content)
+        if by_uid is not None:
+            for u in content:
+                by_uid[u["userId"]] = u
+        is_last = bool(d.get("last"))
+        if page % 10 == 0 or is_last or len(collected) >= query_total:
+            total_now = len(by_uid) if by_uid is not None else len(collected)
+            print(f"[+] Page {page} ({label}): {len(collected)}/{query_total} (unique={total_now})", flush=True)
+        page += 1
+
+    return collected, query_total, hit_window_cap
+
+
 def run_sync(conn, force=False, if_needed=False):
     cfg = sheet_writer.load_config()
     today_str = sheet_writer.now_wib().strftime("%Y-%m-%d")
@@ -278,60 +354,26 @@ def run_sync(conn, force=False, if_needed=False):
         total_agg = sum(int(x.get("docCount") or 0) for x in (agg.get("searchAggregation") or []))
         print(f"[+] Aggregation OK: total_agg={total_agg} ({agg.get('searchAggregation')})", flush=True)
 
-        page_size = 10
-        users = []
-        r0 = curl_post_json(
-            cfg,
-            "/app/api/analytic/api/v1/user-progress/progress-users-by-role",
-            {
-                "surveyPeriodId": cfg["survey_period_id"],
-                "surveyRoleId": cfg["role_pencacah_id"],
-                "size": page_size,
-                "page": 0,
-                "search": "",
-                "target": "TARGET_ONLY",
-                "region": {f"region{i}Id": None for i in range(1, 11)},
-                "regionSummaryLevel": 6,
-            },
-            conn=conn,
-        )
-        first_resp = r0.get("data") or {}
-        if not r0.get("success") or not isinstance(first_resp, dict):
-            raise RuntimeError(f"Failed fetching page 0 from progress-users-by-role: {r0}")
+        by_uid = {}
+        first_users, total_elements, hit_cap = fetch_role_query(cfg, conn, page_delay, search_str="", by_uid=by_uid)
 
-        users.extend(first_resp.get("content") or [])
-        total_elements = int(first_resp.get("totalElements") or len(users))
-        is_last = bool(first_resp.get("last"))
-        print(f"[+] Page 0 (size={page_size}): {len(users)}/{total_elements}", flush=True)
+        if hit_cap or len(by_uid) < total_elements:
+            last_u = (first_users[-1].get("username") or "a").strip().lower() if first_users else "a"
+            start_ch = last_u[0] if "a" <= last_u[0] <= "z" else "a"
+            tail_chars = [chr(c) for c in range(ord(start_ch), ord("z") + 1)]
+            for ch in tail_chars:
+                if len(by_uid) >= total_elements:
+                    break
+                time.sleep(page_delay)
+                _, sub_total, sub_cap = fetch_role_query(cfg, conn, page_delay, search_str=ch, by_uid=by_uid, target_total=total_elements)
+                if sub_cap:
+                    for c2 in "abcdefghijklmnopqrstuvwxyz0123456789":
+                        if len(by_uid) >= total_elements:
+                            break
+                        time.sleep(page_delay)
+                        fetch_role_query(cfg, conn, page_delay, search_str=ch + c2, by_uid=by_uid, target_total=total_elements)
 
-        page = 1
-        while not is_last and len(users) < total_elements:
-            time.sleep(page_delay)
-            resp = curl_post_json(
-                cfg,
-                "/app/api/analytic/api/v1/user-progress/progress-users-by-role",
-                {
-                    "surveyPeriodId": cfg["survey_period_id"],
-                    "surveyRoleId": cfg["role_pencacah_id"],
-                    "size": page_size,
-                    "page": page,
-                    "search": "",
-                    "target": "TARGET_ONLY",
-                    "region": {f"region{i}Id": None for i in range(1, 11)},
-                    "regionSummaryLevel": 6,
-                },
-                conn=conn,
-            )
-            d = resp.get("data") or {}
-            content = d.get("content") or []
-            if not content:
-                raise RuntimeError(f"Empty page {page} before reaching totalElements ({len(users)}/{total_elements})")
-            users.extend(content)
-            is_last = bool(d.get("last"))
-            if page % 10 == 0 or is_last or len(users) >= total_elements:
-                print(f"[+] Page {page}: {len(users)}/{total_elements}", flush=True)
-            page += 1
-
+        users = list(by_uid.values())
         if len(users) < total_elements:
             raise RuntimeError(f"Incomplete pagination guard triggered: {len(users)}/{total_elements}")
 
