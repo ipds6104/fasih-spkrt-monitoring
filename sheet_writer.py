@@ -167,6 +167,88 @@ def sheets_request(method, url, token, body=None):
         return json.loads(raw) if raw else {}
 
 
+def parse_assignments_to_records(assignments):
+    """Aggregate raw datatable assignment objects into (Sub-SLS, user, role) records + extra statuses."""
+    grouped = {}
+    extra_statuses = set()
+    for a in assignments:
+        reg = a.get("region") or {}
+        l6 = (((reg.get("level1") or {}).get("level2") or {}).get("level3") or {}).get("level4") or {}
+        l5 = l6.get("level5") or {}
+        subsls = l5.get("level6") or {}
+        code = str(subsls.get("fullCode") or l5.get("fullCode") or "").strip()
+        if not code:
+            ident = str(a.get("codeIdentity") or "").strip()
+            code = ident.split(" - ", 1)[0].strip()
+        if not code:
+            continue
+
+        username = str(a.get("currentUserUsername") or "").strip()
+        uid = str(a.get("currentUserId") or "").strip()
+        role = str(a.get("currentUserSurveyRoleName") or "").strip()
+        if not username:
+            username = "(Belum Assign)"
+            if not role:
+                role = "Belum Assign"
+        elif not role:
+            role = "Pencacah"
+
+        status = str(a.get("assignmentStatusAlias") or "").strip()
+        key = (code, username, uid, role)
+        rec = grouped.get(key)
+        if rec is None:
+            rec = {
+                "code": code,
+                "username": username,
+                "uid": uid,
+                "role": role,
+                "total": 0,
+                "counts": {k: 0 for k in KNOWN_STATUS_KEYS},
+                "other_total": 0,
+                "others": {},
+            }
+            grouped[key] = rec
+
+        rec["total"] += 1
+        if status in rec["counts"]:
+            rec["counts"][status] += 1
+        elif status:
+            rec["others"][status] = rec["others"].get(status, 0) + 1
+            rec["other_total"] += 1
+            extra_statuses.add(status)
+
+    records = list(grouped.values())
+    return records, sorted(extra_statuses)
+
+
+def fetch_existing_fasih_raw_by_kab(spreadsheet_id, token):
+    """Read current FASIH_Raw sheet and compute exact per-Kab totals and status maps."""
+    read_rng = urllib.parse.quote("FASIH_Raw!A1:ZZ")
+    read_url = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{read_rng}"
+    existing_resp = sheets_request("GET", read_url, token)
+    all_existing = existing_resp.get("values", [])
+    existing_header = all_existing[0] if all_existing else []
+    extra_cols = [str(h).strip() for h in existing_header[16:] if str(h).strip()]
+    existing_rows = [normalize_existing_row(r, extra_cols) for r in all_existing[1:] if r and str(r[0]).strip()]
+
+    per_kab = {}
+    for row in existing_rows:
+        kab = row[0][:4] if len(row[0]) >= 4 else ""
+        if not kab:
+            continue
+        bucket = per_kab.setdefault(kab, {"total": 0, "statuses": {}})
+        bucket["total"] += int(row[4])
+        for i, k in enumerate(KNOWN_STATUS_KEYS):
+            val = int(row[5 + i])
+            if val:
+                bucket["statuses"][k] = bucket["statuses"].get(k, 0) + val
+        for j, st in enumerate(extra_cols):
+            val = int(row[16 + j])
+            if val:
+                bucket["statuses"][st] = bucket["statuses"].get(st, 0) + val
+    return extra_cols, existing_rows, per_kab
+
+
 def parse_users_to_records(users):
     """Flatten progress-users-by-role entries into structured dicts + discovered extra status names."""
     records = []
@@ -381,18 +463,26 @@ def ingest_payload(payload):
     token = google_auth.get_google_access_token()
 
     source = str(payload.get("source") or "ThinkStation-Headless-VPN-Relay")
+    assignments = payload.get("assignments")
     users = payload.get("users") or []
-    total_elements = int(payload.get("totalElements") or len(users))
-    total_agg = int(payload.get("totalAggAssignments") or 0)
 
-    records, new_extra_cols = parse_users_to_records(users)
-    if not records:
-        raise ValueError("Payload does not contain any regionSummary rows")
+    if assignments is not None:
+        records, new_extra_cols = parse_assignments_to_records(assignments)
+        unique_users_count = len({r["username"] for r in records if r["username"] and r["username"] != "(Belum Assign)"})
+        total_elements = int(payload.get("totalElements") or unique_users_count)
+    else:
+        records, new_extra_cols = parse_users_to_records(users)
+        unique_users_count = len(users)
+        total_elements = int(payload.get("totalElements") or len(users))
+
+    total_agg = int(payload.get("totalAggAssignments") or 0)
+    if not records and not payload.get("keep_existing_other_kabs"):
+        raise ValueError("Payload does not contain any records")
 
     ts_wib = now_wib()
     ts_str = ts_wib.strftime("%Y-%m-%d %H:%M:%S WIB")
 
-    read_rng = urllib.parse.quote("FASIH_Raw!A1:Z")
+    read_rng = urllib.parse.quote("FASIH_Raw!A1:ZZ")
     read_url = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{read_rng}"
     existing_resp = sheets_request("GET", read_url, token)
     all_existing = existing_resp.get("values", [])
@@ -401,21 +491,39 @@ def ingest_payload(payload):
     extra_cols = list(dict.fromkeys(existing_extra_cols + new_extra_cols))
 
     incoming_rows = records_to_rows(records, extra_cols, ts_str)
-    incoming_kabs = sorted({r[0][:4] for r in incoming_rows if len(r[0]) >= 4})
-    is_full_scope = len(incoming_kabs) >= 5 or total_elements >= 350
+    fetched_kabs = sorted(payload.get("fetched_kabs") or {r[0][:4] for r in incoming_rows if len(r[0]) >= 4})
+    is_full_scope = bool(payload.get("is_full_scope")) or (
+        not payload.get("keep_existing_other_kabs") and (len(fetched_kabs) >= 5 or total_elements >= 350)
+    )
 
     existing_rows = [normalize_existing_row(r, extra_cols) for r in all_existing[1:] if r and str(r[0]).strip()]
     prev_row_count = len(existing_rows)
 
-    if is_full_scope:
-        final_rows = incoming_rows
-        scope_status = "OK_FULL" if len(users) >= total_elements else f"OK_PARTIAL_{len(users)}of{total_elements}"
-    else:
-        kept_rows = [r for r in existing_rows if r[0][:4] not in incoming_kabs]
+    if payload.get("keep_existing_other_kabs"):
+        fetched_set = set(fetched_kabs)
+        kept_rows = [r for r in existing_rows if r[0][:4] not in fetched_set]
         final_rows = kept_rows + incoming_rows
-        scope_status = f"OK_UPSERT_KAB_{','.join(incoming_kabs)}"
+        total_user_count = len({r[1] for r in final_rows if r[1] and r[1] != "(Belum Assign)"})
+        sum_final = sum(int(r[4]) for r in final_rows)
+        if total_agg > 0 and sum_final == total_agg:
+            scope_status = "OK_FULL"
+        else:
+            scope_status = f"OK_HYBRID_KAB_{len(fetched_kabs)}"
+    elif is_full_scope:
+        final_rows = incoming_rows
+        total_user_count = unique_users_count
+        sum_final = sum(int(r[4]) for r in final_rows)
+        if assignments is not None:
+            scope_status = "OK_FULL" if (total_agg <= 0 or sum_final == total_agg) else f"OK_PARTIAL_AGG_{sum_final}of{total_agg}"
+        else:
+            scope_status = "OK_FULL" if len(users) >= total_elements else f"OK_PARTIAL_{len(users)}of{total_elements}"
+    else:
+        kept_rows = [r for r in existing_rows if r[0][:4] not in fetched_kabs]
+        final_rows = kept_rows + incoming_rows
+        total_user_count = len({r[1] for r in final_rows if r[1] and r[1] != "(Belum Assign)"})
+        scope_status = f"OK_UPSERT_KAB_{','.join(fetched_kabs)}"
 
-    final_rows.sort(key=lambda r: (r[0], r[1]))
+    final_rows.sort(key=lambda r: (r[0], 0 if r[3] == "Pencacah" else 1, r[1]))
 
     headers = FASIH_RAW_BASE_HEADERS + extra_cols
     end_col_letter = col_index_to_letter(len(headers) - 1)
@@ -440,13 +548,14 @@ def ingest_payload(payload):
 
     sum_total_sheet = sum(int(r[4]) for r in final_rows)
     effective_agg = total_agg if total_agg > 0 else sum_total_sheet
+    log_user_count = total_user_count if total_user_count > 0 else total_elements
 
     write_sync_log(
         spreadsheet_id,
         token,
         ts_str,
-        f"{source} ({len(users)}/{total_elements} PCL)",
-        len(users),
+        f"{source} ({log_user_count} PCL, {len(fetched_kabs)} Kab)",
+        log_user_count,
         len(final_rows),
         effective_agg,
         scope_status,
@@ -456,15 +565,19 @@ def ingest_payload(payload):
         "date_wib": ts_wib.strftime("%Y-%m-%d"),
         "timestamp_wib": ts_str,
         "source": source,
-        "incoming_users": len(users),
+        "incoming_users": log_user_count,
         "total_elements": total_elements,
         "incoming_rows": len(incoming_rows),
         "sheet_rows": len(final_rows),
-        "incoming_kabs": incoming_kabs,
+        "sheet_total_assignments": sum_total_sheet,
+        "fetched_kabs": fetched_kabs,
+        "incoming_kabs": sorted({r[0][:4] for r in final_rows if len(r[0]) >= 4}),
         "extra_statuses": extra_cols,
         "total_agg": effective_agg,
         "status": scope_status,
     }
+    if "have_not_assigned" in payload:
+        summary["have_not_assigned"] = int(payload["have_not_assigned"])
     save_last_sync(summary)
     return summary
 
