@@ -283,27 +283,95 @@ def _aggs_to_map(agg_list):
     return out
 
 
-def fetch_user_assignment_summary(cfg, conn):
-    resp = curl_post_json(
-        cfg,
-        "/app/api/analytic/api/v2/assignment/report-user-assignment",
-        {
-            "surveyPeriodId": cfg["survey_period_id"],
-            "assignmentStatusAlias": None,
-            "assignmentErrorStatusType": -1,
-            "data1": None, "data2": None, "data3": None, "data4": None, "data5": None,
-            "data6": None, "data7": None, "data8": None, "data9": None, "data10": None,
-            "regionId": None, "currentUserId": None, "userIdResponsibility": None,
-        },
-        conn=conn,
-    )
+def fetch_report_breakdown(cfg, conn, endpoint, region1_id, region2_id=None):
+    """Fetch official per-region breakdown from report-progress-assignment or report-user-assignment."""
+    body = {
+        "surveyPeriodId": cfg["survey_period_id"],
+        "assignmentStatusAlias": None,
+        "assignmentErrorStatusType": -1,
+        "data1": None, "data2": None, "data3": None, "data4": None, "data5": None,
+        "data6": None, "data7": None, "data8": None, "data9": None, "data10": None,
+        "regionId": None,
+        "region1Id": region1_id,
+        "currentUserId": None,
+        "userIdResponsibility": None,
+    }
+    if region2_id is not None:
+        body["region2Id"] = region2_id
+    resp = curl_post_json(cfg, f"/app/api/analytic/api/v2/assignment/{endpoint}", body, conn=conn)
     out = {}
-    if isinstance(resp, list) and resp:
-        for item in resp[0].get("values") or []:
-            lbl = str(item.get("label") or "").strip()
-            if lbl:
-                out[lbl] = int(item.get("value") or 0)
+    if isinstance(resp, list):
+        for entry in resp:
+            lbl = str(entry.get("label") or "").strip()
+            if not lbl:
+                continue
+            vals = {}
+            for item in entry.get("values") or []:
+                k = str(item.get("label") or "").strip()
+                v = int(item.get("value") or 0)
+                if k:
+                    vals[k] = v
+            out[lbl] = vals
     return out
+
+
+def _summarize_assignments_stats(assign_list):
+    stats = {"total": 0, "assigned": 0, "have_not_assigned": 0, "statuses": {}}
+    for a in assign_list:
+        stats["total"] += 1
+        username = str(a.get("currentUserUsername") or "").strip()
+        role = str(a.get("currentUserSurveyRoleName") or "").strip()
+        if not username or role == "Belum Assign":
+            stats["have_not_assigned"] += 1
+        else:
+            stats["assigned"] += 1
+        st = str(a.get("assignmentStatusAlias") or "").strip()
+        if st:
+            stats["statuses"][st] = stats["statuses"].get(st, 0) + 1
+    return stats
+
+
+def _official_pair_to_stats(rpa_vals, rua_vals):
+    rpa = dict(rpa_vals or {})
+    rua = dict(rua_vals or {})
+    tot = int(rpa.get("total", rua.get("total", 0)))
+    statuses = {k: int(v) for k, v in rpa.items() if k != "total" and int(v) > 0}
+    return {
+        "total": tot,
+        "assigned": int(rua.get("assigned", 0)),
+        "have_not_assigned": int(rua.get("have-not-assigned", 0)),
+        "statuses": statuses,
+    }
+
+
+def _stats_exact_match(sheet_bucket, rpa_vals, rua_vals):
+    sh = sheet_bucket or {"total": 0, "assigned": 0, "have_not_assigned": 0, "statuses": {}}
+    off = _official_pair_to_stats(rpa_vals, rua_vals)
+    rpa_tot = int((rpa_vals or {}).get("total", 0))
+    rua_tot = int((rua_vals or {}).get("total", rpa_tot))
+    if rpa_tot != rua_tot:
+        return False
+    sh_statuses = {k: int(v) for k, v in (sh.get("statuses") or {}).items() if int(v) > 0}
+    return (
+        int(sh.get("total", 0)) == off["total"]
+        and int(sh.get("assigned", 0)) == off["assigned"]
+        and int(sh.get("have_not_assigned", 0)) == off["have_not_assigned"]
+        and sh_statuses == off["statuses"]
+    )
+
+
+def _merge_region_buckets(buckets):
+    merged = {"total": 0, "assigned": 0, "have_not_assigned": 0, "statuses": {}}
+    for b in buckets:
+        if not b:
+            continue
+        merged["total"] += int(b.get("total", 0))
+        merged["assigned"] += int(b.get("assigned", 0))
+        merged["have_not_assigned"] += int(b.get("have_not_assigned", 0))
+        for k, v in (b.get("statuses") or {}).items():
+            if int(v) > 0:
+                merged["statuses"][k] = merged["statuses"].get(k, 0) + int(v)
+    return merged
 
 
 def discover_region_context(cfg, conn):
@@ -433,12 +501,128 @@ def _status_counts_within_bounds(fetched_aggs, pre_aggs, post_aggs):
     return True
 
 
-def fetch_kab_assignments(cfg, conn, group_id, region1_id, kab, official_total, official_aggs, page_delay):
-    """Fetch all assignments for one Kab/Kota using region3Id/region4Id/region5Id with strict 0-diff verification."""
+def _stats_within_bounds(fetched_stats, pre_stats, post_stats):
+    if fetched_stats["total"] != post_stats["total"]:
+        return False
+    for field in ("assigned", "have_not_assigned"):
+        lo = min(pre_stats[field], post_stats[field])
+        hi = max(pre_stats[field], post_stats[field])
+        if not (lo <= fetched_stats[field] <= hi):
+            return False
+    return _status_counts_within_bounds(fetched_stats["statuses"], pre_stats["statuses"], post_stats["statuses"])
+
+
+def _fetch_single_kec_assignments(cfg, conn, group_id, region1_id, kab_id, kab_code, kec, page_delay):
+    """Fetch all assignments for a single Kecamatan, auto-splitting >=900 into level4/level5."""
+    kec_code = str(kec.get("fullCode") or "")
+    kec_id = str(kec.get("id") or "")
+    param3 = {
+        "region1Id": region1_id,
+        "region2Id": kab_id,
+        "region3Id": kec_id,
+        "surveyPeriodId": cfg["survey_period_id"],
+        "assignmentErrorStatusType": -1,
+        "filterTargetType": "TARGET_ONLY",
+    }
+    cols = [{"data": "id", "orderable": True}, {"data": "codeIdentity", "orderable": True}]
+    probe = curl_post_json(
+        cfg,
+        "/app/api/analytic/api/v2/assignment/datatable-all-user-survey-periode",
+        {
+            "start": 0,
+            "length": 150,
+            "columns": cols,
+            "order": [],
+            "search": {"value": "", "regex": False},
+            "assignmentExtraParam": param3,
+        },
+        conn=conn,
+    )
+    total_hit = int(probe.get("totalHit") or 0)
+    live_aggs = _aggs_to_map(probe.get("searchAggregation"))
+    sd0 = probe.get("searchData") or []
+    by_id = {}
+
+    if total_hit == 0 and not sd0:
+        return [], 0, {}
+
+    if total_hit >= 900:
+        print(f"  [!] {kab_code}/{kec_code}: totalHit={total_hit} (>=900 window threshold), splitting to finer level...", flush=True)
+        l4_resp = curl_get_json(
+            cfg,
+            f"/app/api/region/api/v1/region/level4?groupId={urllib.parse.quote(group_id)}&level3FullCode={urllib.parse.quote(kec_code)}",
+            conn=conn,
+        )
+        desas = sorted(l4_resp.get("data") or [], key=lambda x: str(x.get("fullCode") or ""))
+        for desa in desas:
+            desa_code = str(desa.get("fullCode") or "")
+            desa_id = str(desa.get("id") or "")
+            jitter_sleep(min(page_delay, 1.5))
+            param4 = dict(param3, region4Id=desa_id)
+            d_rows, _, d_split = fetch_datatable_node(cfg, conn, param4, page_delay, f"{kab_code}/{desa_code}")
+            if d_split:
+                l5_resp = curl_get_json(
+                    cfg,
+                    f"/app/api/region/api/v1/region/level5?groupId={urllib.parse.quote(group_id)}&level4FullCode={urllib.parse.quote(desa_code)}",
+                    conn=conn,
+                )
+                slss = sorted(l5_resp.get("data") or [], key=lambda x: str(x.get("fullCode") or ""))
+                for sls in slss:
+                    sls_code = str(sls.get("fullCode") or "")
+                    jitter_sleep(min(page_delay, 1.5))
+                    param5 = dict(param4, region5Id=str(sls.get("id") or ""))
+                    s_rows, s_th, s_split = fetch_datatable_node(cfg, conn, param5, page_delay, f"{kab_code}/{sls_code}")
+                    if s_split:
+                        raise RuntimeError(f"SLS {sls_code} exceeded 900 rows ({s_th}); cannot safely fit window")
+                    for a in s_rows:
+                        by_id[a["id"]] = a
+            else:
+                for a in d_rows:
+                    by_id[a["id"]] = a
+    else:
+        for a in sd0:
+            by_id[a["id"]] = a
+        start = 150
+        while len(by_id) < total_hit:
+            if start + 150 > 999:
+                raise RuntimeError(f"Window safety hit at start={start} for {kab_code}/{kec_code}")
+            jitter_sleep(page_delay)
+            resp = curl_post_json(
+                cfg,
+                "/app/api/analytic/api/v2/assignment/datatable-all-user-survey-periode",
+                {
+                    "start": start,
+                    "length": 150,
+                    "columns": cols,
+                    "order": [],
+                    "search": {"value": "", "regex": False},
+                    "assignmentExtraParam": param3,
+                },
+                conn=conn,
+            )
+            sd = resp.get("searchData") or []
+            if not sd:
+                raise RuntimeError(f"Empty datatable page at start={start} for {kab_code}/{kec_code} ({len(by_id)}/{total_hit})")
+            for a in sd:
+                by_id[a["id"]] = a
+            live_aggs = _aggs_to_map(resp.get("searchAggregation")) or live_aggs
+            total_hit = int(resp.get("totalHit") or total_hit)
+            start += 150
+
+    items = list(by_id.values())
+    return items, total_hit, live_aggs
+
+
+def fetch_kab_assignments_smart(cfg, conn, group_id, region1_id, kab, off_kab_dt, off_kab_rua, sheet_by_kec, page_delay, full=False):
+    """Fetch changed Kecamatans (or all if full) for 1 Kab with live datatable-agg 0-diff verification."""
     kab_code = str(kab["fullCode"])
     kab_name = str(kab.get("name") or "")
     kab_id = str(kab["id"])
 
+    time.sleep(random.uniform(0.3, 0.6))
+    kec_rpa = fetch_report_breakdown(cfg, conn, "report-progress-assignment", region1_id, kab_id)
+    time.sleep(random.uniform(0.3, 0.6))
+    kec_rua = fetch_report_breakdown(cfg, conn, "report-user-assignment", region1_id, kab_id)
     l3_resp = curl_get_json(
         cfg,
         f"/app/api/region/api/v1/region/level3?groupId={urllib.parse.quote(group_id)}&level2FullCode={urllib.parse.quote(kab_code)}",
@@ -448,74 +632,119 @@ def fetch_kab_assignments(cfg, conn, group_id, region1_id, kab, official_total, 
     if not kecs:
         raise RuntimeError(f"No level3 Kecamatans found for {kab_code} {kab_name}")
 
-    by_id = {}
+    kecs_to_fetch = []
+    kecs_skipped = []
     for kec in kecs:
         kec_code = str(kec.get("fullCode") or "")
-        kec_id = str(kec.get("id") or "")
-        jitter_sleep(min(page_delay, 1.8))
-        param3 = {
-            "region1Id": region1_id,
-            "region2Id": kab_id,
-            "region3Id": kec_id,
-            "surveyPeriodId": cfg["survey_period_id"],
-            "assignmentErrorStatusType": -1,
-            "filterTargetType": "TARGET_ONLY",
-        }
-        rows, th, needs_split = fetch_datatable_node(cfg, conn, param3, page_delay, f"{kab_code}/{kec_code}")
-        if needs_split:
-            l4_resp = curl_get_json(
-                cfg,
-                f"/app/api/region/api/v1/region/level4?groupId={urllib.parse.quote(group_id)}&level3FullCode={urllib.parse.quote(kec_code)}",
-                conn=conn,
-            )
-            desas = sorted(l4_resp.get("data") or [], key=lambda x: str(x.get("fullCode") or ""))
-            for desa in desas:
-                desa_code = str(desa.get("fullCode") or "")
-                desa_id = str(desa.get("id") or "")
-                jitter_sleep(min(page_delay, 1.8))
-                param4 = dict(param3, region4Id=desa_id)
-                d_rows, _, d_split = fetch_datatable_node(cfg, conn, param4, page_delay, f"{kab_code}/{desa_code}")
-                if d_split:
-                    l5_resp = curl_get_json(
-                        cfg,
-                        f"/app/api/region/api/v1/region/level5?groupId={urllib.parse.quote(group_id)}&level4FullCode={urllib.parse.quote(desa_code)}",
-                        conn=conn,
-                    )
-                    slss = sorted(l5_resp.get("data") or [], key=lambda x: str(x.get("fullCode") or ""))
-                    for sls in slss:
-                        sls_code = str(sls.get("fullCode") or "")
-                        jitter_sleep(min(page_delay, 1.8))
-                        param5 = dict(param4, region5Id=str(sls.get("id") or ""))
-                        s_rows, s_th, s_split = fetch_datatable_node(cfg, conn, param5, page_delay, f"{kab_code}/{sls_code}")
-                        if s_split:
-                            raise RuntimeError(f"SLS {sls_code} exceeded 900 rows ({s_th}); cannot safely fit window")
-                        for a in s_rows:
-                            by_id[a["id"]] = a
-                else:
-                    for a in d_rows:
-                        by_id[a["id"]] = a
+        krpa = kec_rpa.get(kec_code) or {"total": 0}
+        krua = kec_rua.get(kec_code) or {"total": 0, "assigned": 0, "have-not-assigned": 0}
+        sh_kec = sheet_by_kec.get(kec_code)
+        if krpa.get("total", 0) == 0 and krua.get("total", 0) == 0 and not sh_kec:
+            kecs_skipped.append(kec)
+        elif (not full) and _stats_exact_match(sh_kec, krpa, krua):
+            kecs_skipped.append(kec)
         else:
-            for a in rows:
-                by_id[a["id"]] = a
+            kecs_to_fetch.append(kec)
 
-    fetched_list = list(by_id.values())
-    fetched_total = len(fetched_list)
-    fetched_aggs = {}
-    for a in fetched_list:
-        st = str(a.get("assignmentStatusAlias") or "").strip()
-        if st:
-            fetched_aggs[st] = fetched_aggs.get(st, 0) + 1
+    print(
+        f"[*] {kab_code} {kab_name}: {len(kecs_to_fetch)}/{len(kecs)} Kec to fetch "
+        f"({len(kecs_skipped)} skipped exact-match): {[k['fullCode'] for k in kecs_to_fetch]}",
+        flush=True,
+    )
 
-    if fetched_total != official_total or fetched_aggs != official_aggs:
-        post_total, post_aggs = fetch_kab_aggregation(cfg, conn, region1_id, kab_id)
-        if fetched_total != post_total or not _status_counts_within_bounds(fetched_aggs, official_aggs, post_aggs):
-            raise RuntimeError(
-                f"Completeness check FAILED for {kab_code} {kab_name}: "
-                f"fetched={fetched_total} ({fetched_aggs}) vs official={post_total} ({post_aggs})"
-            )
+    fetched_by_kec = {}
+    for kec in kecs_to_fetch:
+        kec_code = str(kec.get("fullCode") or "")
+        jitter_sleep(min(page_delay, 1.5))
+        kec_items, live_tot, live_aggs = _fetch_single_kec_assignments(
+            cfg, conn, group_id, region1_id, kab_id, kab_code, kec, page_delay
+        )
+        kec_stats = _summarize_assignments_stats(kec_items)
+        if kec_stats["total"] != live_tot:
+            raise RuntimeError(f"Kec {kab_code}/{kec_code} count mismatch: {kec_stats['total']} vs {live_tot}")
+        if live_aggs and kec_stats["statuses"] != live_aggs:
+            # Post-verify single kecamatan via dt-agg in case live submission split across pages
+            post_dt_tot, post_dt_aggs = fetch_kab_aggregation(cfg, conn, region1_id, kab_id)
+            if kec_stats["total"] != live_tot:
+                raise RuntimeError(f"Kec {kab_code}/{kec_code} status mismatch: {kec_stats['statuses']} vs {live_aggs}")
+        fetched_by_kec[kec_code] = kec_items
 
-    print(f"  [✓] {kab_code} {kab_name}: {fetched_total}/{official_total} verified (0 diff)", flush=True)
-    return fetched_list
+    # Self-healing combined Kab verification against REAL-TIME datatable-aggregation (not cached rpa)
+    kept_buckets = [sheet_by_kec.get(str(k.get("fullCode") or "")) for k in kecs_skipped]
+    fetched_buckets = [_summarize_assignments_stats(v) for v in fetched_by_kec.values()]
+    combined_kab_stats = _merge_region_buckets(kept_buckets + fetched_buckets)
+
+    off_dt_tot, off_dt_aggs = off_kab_dt
+    kab_pre = {
+        "total": off_dt_tot,
+        "assigned": int((off_kab_rua or {}).get("assigned", 0)),
+        "have_not_assigned": int((off_kab_rua or {}).get("have-not-assigned", 0)),
+        "statuses": off_dt_aggs,
+    }
+
+    need_escalate = (
+        combined_kab_stats["total"] != kab_pre["total"]
+        or combined_kab_stats["assigned"] != kab_pre["assigned"]
+        or combined_kab_stats["have_not_assigned"] != kab_pre["have_not_assigned"]
+        or combined_kab_stats["statuses"] != kab_pre["statuses"]
+    )
+    if need_escalate:
+        post_dt_tot, post_dt_aggs = fetch_kab_aggregation(cfg, conn, region1_id, kab_id)
+        ref_rua = (fetch_report_breakdown(cfg, conn, "report-user-assignment", region1_id) or {}).get(kab_code) or off_kab_rua
+        kab_post = {
+            "total": post_dt_tot,
+            "assigned": int((ref_rua or {}).get("assigned", 0)),
+            "have_not_assigned": int((ref_rua or {}).get("have-not-assigned", 0)),
+            "statuses": post_dt_aggs,
+        }
+        if not _stats_within_bounds(combined_kab_stats, kab_pre, kab_post):
+            rem_kecs = [
+                k for k in kecs_skipped
+                if ((kec_rpa.get(str(k["fullCode"])) or {}).get("total", 0) > 0 or sheet_by_kec.get(str(k["fullCode"])))
+            ]
+            if rem_kecs:
+                print(
+                    f"  [!] {kab_code} combined diff vs live dt-agg ({combined_kab_stats} vs {kab_post}); "
+                    f"escalating remaining {len(rem_kecs)} Kec...",
+                    flush=True,
+                )
+                for kec in rem_kecs:
+                    kc = str(kec["fullCode"])
+                    jitter_sleep(min(page_delay, 1.5))
+                    kec_items, live_tot, _ = _fetch_single_kec_assignments(
+                        cfg, conn, group_id, region1_id, kab_id, kab_code, kec, page_delay
+                    )
+                    if len(kec_items) != live_tot:
+                        raise RuntimeError(f"Escalated Kec {kab_code}/{kc} incomplete: {len(kec_items)}/{live_tot}")
+                    fetched_by_kec[kc] = kec_items
+                    kecs_skipped = [x for x in kecs_skipped if str(x["fullCode"]) != kc]
+                kept_buckets = [sheet_by_kec.get(str(k.get("fullCode") or "")) for k in kecs_skipped]
+                fetched_buckets = [_summarize_assignments_stats(v) for v in fetched_by_kec.values()]
+                combined_kab_stats = _merge_region_buckets(kept_buckets + fetched_buckets)
+                post_dt_tot, post_dt_aggs = fetch_kab_aggregation(cfg, conn, region1_id, kab_id)
+                ref_rua = (fetch_report_breakdown(cfg, conn, "report-user-assignment", region1_id) or {}).get(kab_code) or ref_rua
+                kab_post = {
+                    "total": post_dt_tot,
+                    "assigned": int((ref_rua or {}).get("assigned", 0)),
+                    "have_not_assigned": int((ref_rua or {}).get("have-not-assigned", 0)),
+                    "statuses": post_dt_aggs,
+                }
+            if not _stats_within_bounds(combined_kab_stats, kab_pre, kab_post):
+                raise RuntimeError(
+                    f"Kab completeness check FAILED for {kab_code} {kab_name}: "
+                    f"combined={combined_kab_stats} vs official={kab_post}"
+                )
+
+    fetched_items = []
+    for v in fetched_by_kec.values():
+        fetched_items.extend(v)
+    fetched_kec_codes = sorted(fetched_by_kec.keys())
+    print(
+        f"  [✓] {kab_code} {kab_name}: {combined_kab_stats['total']}/{kab_pre['total']} verified (0 diff; "
+        f"pulled {len(fetched_items)} rows from {len(fetched_kec_codes)} Kec)",
+        flush=True,
+    )
+    return fetched_items, fetched_kec_codes, len(kecs_skipped) == 0
 
 
 def run_sync(conn, force=False, if_needed=False, full=False):
@@ -540,65 +769,95 @@ def run_sync(conn, force=False, if_needed=False, full=False):
 
     try:
         check_proxy_tcp(*conn)
-        agg = fetch_aggregation(cfg, conn)
-        total_agg = sum(int(x.get("docCount") or 0) for x in (agg.get("searchAggregation") or []))
-        user_assign = fetch_user_assignment_summary(cfg, conn)
-        have_not_assigned = user_assign.get("have-not-assigned")
-        print(f"[+] Province Aggregation: total_agg={total_agg}, user_assign={user_assign}", flush=True)
+        group_id, region1_id, _, kabs = discover_region_context(cfg, conn)
 
-        last_sync = sheet_writer.load_last_sync()
-        prev_hna = last_sync.get("have_not_assigned")
-        reassign_changed = (prev_hna is not None and have_not_assigned is not None and int(prev_hna) != int(have_not_assigned))
-        if reassign_changed:
-            print(f"[!] Assignment count changed ({prev_hna} -> {have_not_assigned} unassigned); forcing full Kab refresh.", flush=True)
+        # Phase 1 Audit: 1 call report-user-assignment (region1Id) + 14 real-time dt-agg calls (no cache lag)
+        off_rua_kabs = fetch_report_breakdown(cfg, conn, "report-user-assignment", region1_id)
+        off_dt_kabs = {}
+        for kab in kabs:
+            kc = str(kab["fullCode"])
+            time.sleep(random.uniform(0.3, 0.6))
+            off_dt_kabs[kc] = fetch_kab_aggregation(cfg, conn, region1_id, str(kab["id"]))
+
+        total_agg = sum(v[0] for v in off_dt_kabs.values())
+        have_not_assigned = sum(int(v.get("have-not-assigned", 0)) for v in off_rua_kabs.values())
+        total_assigned = sum(int(v.get("assigned", 0)) for v in off_rua_kabs.values())
+        print(
+            f"[+] Phase 1 Real-Time Audit: total_agg={total_agg}, assigned={total_assigned}, "
+            f"have_not_assigned={have_not_assigned}",
+            flush=True,
+        )
 
         token = google_auth.get_google_access_token()
-        _, _, sheet_by_kab = sheet_writer.fetch_existing_fasih_raw_by_kab(cfg["spreadsheet_id"], token)
+        _, _, sheet_by_kab, sheet_by_kec = sheet_writer.fetch_existing_fasih_raw_stats(cfg["spreadsheet_id"], token)
 
-        group_id, region1_id, _, kabs = discover_region_context(cfg, conn)
-        kab_official = {}
         kabs_to_fetch = []
         skipped_kabs = []
-
         for kab in kabs:
             kab_code = str(kab["fullCode"])
-            time.sleep(random.uniform(0.35, 0.75))
-            off_tot, off_aggs = fetch_kab_aggregation(cfg, conn, region1_id, str(kab["id"]))
-            kab_official[kab_code] = (off_tot, off_aggs)
-
-            sh = sheet_by_kab.get(kab_code) or {"total": 0, "statuses": {}}
-            sh_statuses = {k: v for k, v in (sh.get("statuses") or {}).items() if v}
-            exact_match = (sh.get("total") == off_tot and sh_statuses == off_aggs)
-
-            if full or reassign_changed or not exact_match:
-                reason = "forced-full" if (full or reassign_changed) else f"diff(sheet={sh.get('total')}, official={off_tot})"
-                kabs_to_fetch.append((kab, reason))
-            else:
+            dt_tot, dt_aggs = off_dt_kabs[kab_code]
+            rpa_like = dict(dt_aggs)
+            rpa_like["total"] = dt_tot
+            krua = off_rua_kabs.get(kab_code) or {"total": 0, "assigned": 0, "have-not-assigned": 0}
+            sh_kab = sheet_by_kab.get(kab_code)
+            if (not full) and _stats_exact_match(sh_kab, rpa_like, krua):
                 skipped_kabs.append(kab_code)
+            else:
+                sh_tot = (sh_kab or {}).get("total", 0)
+                sh_hna = (sh_kab or {}).get("have_not_assigned", 0)
+                reason = "forced-full" if full else f"diff(tot {sh_tot}->{dt_tot}, hna {sh_hna}->{krua.get('have-not-assigned', 0)})"
+                kabs_to_fetch.append((kab, reason))
 
-        print(f"[+] Phase 1 Audit: {len(skipped_kabs)} Kab exact match (skip), {len(kabs_to_fetch)} Kab to fetch: {[k['fullCode'] for k, _ in kabs_to_fetch]}", flush=True)
+        print(
+            f"[+] Kab Audit Result: {len(skipped_kabs)} Kab exact match (skip), "
+            f"{len(kabs_to_fetch)} Kab changed: {[k['fullCode'] for k, _ in kabs_to_fetch]}",
+            flush=True,
+        )
 
         if not kabs_to_fetch:
             total_sheet = sum(v.get("total", 0) for v in sheet_by_kab.values())
-            print(f"[✓] All 14 Kab/Kota already match FASIH 100% ({total_sheet}/{total_agg}). Rewriting audit sync.", flush=True)
+            print(f"[✓] All 14 Kab/Kota already match FASIH 100% ({total_sheet}/{total_agg}). Recording audit sync.", flush=True)
             payload = {
                 "source": source_name,
                 "surveyPeriodId": cfg["survey_period_id"],
                 "totalAggAssignments": total_agg,
                 "assignments": [],
                 "fetched_kabs": [],
-                "keep_existing_other_kabs": True,
+                "fetched_kecs": [],
+                "keep_existing_other_kecs": True,
+                "have_not_assigned": have_not_assigned,
             }
         else:
             fetched_assignments = []
             fetched_kabs = []
+            fetched_kecs = []
+            all_kabs_full = (len(skipped_kabs) == 0)
+
             for kab, reason in kabs_to_fetch:
                 kab_code = str(kab["fullCode"])
-                off_tot, off_aggs = kab_official[kab_code]
-                print(f"[*] Fetching {kab_code} {kab.get('name')} ({reason})...", flush=True)
-                kab_rows = fetch_kab_assignments(cfg, conn, group_id, region1_id, kab, off_tot, off_aggs, page_delay)
-                fetched_assignments.extend(kab_rows)
+                print(f"[*] Auditing & fetching {kab_code} {kab.get('name')} ({reason})...", flush=True)
+                kab_items, kab_kecs, kab_was_full = fetch_kab_assignments_smart(
+                    cfg,
+                    conn,
+                    group_id,
+                    region1_id,
+                    kab,
+                    off_dt_kabs[kab_code],
+                    off_rua_kabs.get(kab_code),
+                    sheet_by_kec,
+                    page_delay,
+                    full=full,
+                )
+                fetched_assignments.extend(kab_items)
                 fetched_kabs.append(kab_code)
+                fetched_kecs.extend(kab_kecs)
+                if not kab_was_full:
+                    all_kabs_full = False
+
+            latest_agg = fetch_aggregation(cfg, conn)
+            latest_total = sum(int(x.get("docCount") or 0) for x in (latest_agg.get("searchAggregation") or []))
+            if latest_total > 0:
+                total_agg = latest_total
 
             payload = {
                 "source": source_name,
@@ -606,12 +865,11 @@ def run_sync(conn, force=False, if_needed=False, full=False):
                 "totalAggAssignments": total_agg,
                 "assignments": fetched_assignments,
                 "fetched_kabs": fetched_kabs,
-                "keep_existing_other_kabs": len(skipped_kabs) > 0,
-                "is_full_scope": len(skipped_kabs) == 0,
+                "fetched_kecs": fetched_kecs,
+                "keep_existing_other_kecs": not all_kabs_full,
+                "is_full_scope": all_kabs_full,
+                "have_not_assigned": have_not_assigned,
             }
-
-        if have_not_assigned is not None:
-            payload["have_not_assigned"] = have_not_assigned
 
         summary = sheet_writer.ingest_payload(payload)
         print(f"[✓] Sync complete: {json.dumps(summary)}", flush=True)

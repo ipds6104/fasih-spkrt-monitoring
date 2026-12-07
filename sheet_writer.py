@@ -221,23 +221,22 @@ def parse_assignments_to_records(assignments):
     return records, sorted(extra_statuses)
 
 
-def fetch_existing_fasih_raw_by_kab(spreadsheet_id, token):
-    """Read current FASIH_Raw sheet and compute exact per-Kab totals and status maps."""
-    read_rng = urllib.parse.quote("FASIH_Raw!A1:ZZ")
-    read_url = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{read_rng}"
-    existing_resp = sheets_request("GET", read_url, token)
-    all_existing = existing_resp.get("values", [])
-    existing_header = all_existing[0] if all_existing else []
-    extra_cols = [str(h).strip() for h in existing_header[16:] if str(h).strip()]
-    existing_rows = [normalize_existing_row(r, extra_cols) for r in all_existing[1:] if r and str(r[0]).strip()]
-
-    per_kab = {}
-    for row in existing_rows:
-        kab = row[0][:4] if len(row[0]) >= 4 else ""
-        if not kab:
+def compute_region_stats(rows, extra_cols, prefix_len=4):
+    """Aggregate total, assigned, have_not_assigned, and per-status counts keyed by region code prefix."""
+    stats = {}
+    for row in rows:
+        code = str(row[0]).strip()
+        if len(code) < prefix_len:
             continue
-        bucket = per_kab.setdefault(kab, {"total": 0, "statuses": {}})
-        bucket["total"] += int(row[4])
+        key = code[:prefix_len]
+        bucket = stats.setdefault(key, {"total": 0, "assigned": 0, "have_not_assigned": 0, "statuses": {}})
+        tot = int(row[4])
+        bucket["total"] += tot
+        is_unassigned = (str(row[1]).strip() == "(Belum Assign)" or str(row[3]).strip() == "Belum Assign")
+        if is_unassigned:
+            bucket["have_not_assigned"] += tot
+        else:
+            bucket["assigned"] += tot
         for i, k in enumerate(KNOWN_STATUS_KEYS):
             val = int(row[5 + i])
             if val:
@@ -246,6 +245,29 @@ def fetch_existing_fasih_raw_by_kab(spreadsheet_id, token):
             val = int(row[16 + j])
             if val:
                 bucket["statuses"][st] = bucket["statuses"].get(st, 0) + val
+    return stats
+
+
+def fetch_existing_fasih_raw_stats(spreadsheet_id, token):
+    """Read current FASIH_Raw sheet and return (extra_cols, rows, by_kab, by_kec)."""
+    read_rng = urllib.parse.quote("FASIH_Raw!A1:ZZ")
+    read_url = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{read_rng}"
+    existing_resp = sheets_request("GET", read_url, token)
+    all_existing = existing_resp.get("values", [])
+    existing_header = all_existing[0] if all_existing else []
+    extra_cols = [str(h).strip() for h in existing_header[16:] if str(h).strip()]
+    existing_rows = [normalize_existing_row(r, extra_cols) for r in all_existing[1:] if r and str(r[0]).strip()]
+    return (
+        extra_cols,
+        existing_rows,
+        compute_region_stats(existing_rows, extra_cols, prefix_len=4),
+        compute_region_stats(existing_rows, extra_cols, prefix_len=7),
+    )
+
+
+def fetch_existing_fasih_raw_by_kab(spreadsheet_id, token):
+    """Backward-compatible wrapper returning per-Kab FASIH_Raw stats."""
+    extra_cols, existing_rows, per_kab, _ = fetch_existing_fasih_raw_stats(spreadsheet_id, token)
     return extra_cols, existing_rows, per_kab
 
 
@@ -362,10 +384,10 @@ def ensure_dynamic_status_columns_all_tabs(spreadsheet_id, token, extra_cols):
             {"repeatCell": {"range": {"sheetId": sid, "startRowIndex": header_row_idx + 1, "endRowIndex": max_row_idx, "startColumnIndex": start_idx, "endColumnIndex": end_idx}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
         ])
 
-    # 1. Rekap_KabKota: extra statuses start at S (idx 18), rows 4..19
+    # 1. Rekap_KabKota: extra statuses start at U (idx 20), rows 4..19
     if "Rekap_KabKota" in sheet_ids:
         sid = sheet_ids["Rekap_KabKota"]
-        start_idx = 18
+        start_idx = 20
         end_idx = start_idx + len(extra_cols)
         s_col, e_col = col_index_to_letter(start_idx), col_index_to_letter(end_idx - 1)
         grid_rows = [list(extra_cols)]
@@ -380,10 +402,10 @@ def ensure_dynamic_status_columns_all_tabs(spreadsheet_id, token, extra_cols):
         add_header_and_num_fmt(sid, 3, start_idx, end_idx, 19)
         fmt_reqs.append({"repeatCell": {"range": {"sheetId": sid, "startRowIndex": 18, "endRowIndex": 19, "startColumnIndex": start_idx, "endColumnIndex": end_idx}, "cell": {"userEnteredFormat": {"textFormat": {"bold": True}, "backgroundColor": {"red": 0.95, "green": 0.95, "blue": 0.95}}}, "fields": "userEnteredFormat(textFormat,backgroundColor)"}})
 
-    # 2. Monitoring_SubSLS: extra statuses start at AB (idx 27), rows 1..2
+    # 2. Monitoring_SubSLS: extra statuses start at AC (idx 28), rows 1..2
     if "Monitoring_SubSLS" in sheet_ids:
         sid = sheet_ids["Monitoring_SubSLS"]
-        start_idx = 27
+        start_idx = 28
         end_idx = start_idx + len(extra_cols)
         s_col, e_col = col_index_to_letter(start_idx), col_index_to_letter(end_idx - 1)
         mon_rows = [
@@ -414,28 +436,28 @@ def ensure_dynamic_status_columns_all_tabs(spreadsheet_id, token, extra_cols):
     # If "COMPLETED BY Pengawas" appeared dynamically, ensure "% Approved Pengawas" counts APPROVED + COMPLETED BY Pengawas
     if "COMPLETED BY Pengawas" in extra_cols:
         comp_offset = extra_cols.index("COMPLETED BY Pengawas")
-        mon_comp_col = col_index_to_letter(27 + comp_offset)
-        kab_comp_col = col_index_to_letter(18 + comp_offset)
+        mon_comp_col = col_index_to_letter(28 + comp_offset)
+        kab_comp_col = col_index_to_letter(20 + comp_offset)
         pet_comp_col = col_index_to_letter(19 + comp_offset)
         if "Monitoring_SubSLS" in sheet_ids:
             sheets_request(
                 "PUT",
-                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{urllib.parse.quote('Monitoring_SubSLS!R2')}?valueInputOption=USER_ENTERED",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{urllib.parse.quote('Monitoring_SubSLS!S2')}?valueInputOption=USER_ENTERED",
                 token,
-                {"values": [[f'=ARRAYFORMULA(IF(A2:A="","",IFERROR((V2:V+{mon_comp_col}2:{mon_comp_col})/O2:O,0)))']]},
+                {"values": [[f'=ARRAYFORMULA(IF(A2:A="","",IFERROR((W2:W+{mon_comp_col}2:{mon_comp_col})/O2:O,0)))']]},
             )
         if "Rekap_KabKota" in sheet_ids:
             sheets_request(
                 "PUT",
-                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{urllib.parse.quote('Rekap_KabKota!I5')}?valueInputOption=USER_ENTERED",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{urllib.parse.quote('Rekap_KabKota!K5')}?valueInputOption=USER_ENTERED",
                 token,
-                {"values": [[f'=ARRAYFORMULA(IF(A5:A18="","",IFERROR((SUMIF(Monitoring_SubSLS!$B$2:$B,A5:A18,Monitoring_SubSLS!$V$2:$V)+SUMIF(Monitoring_SubSLS!$B$2:$B,A5:A18,Monitoring_SubSLS!${mon_comp_col}$2:${mon_comp_col}))/F5:F18,0)))']]},
+                {"values": [[f'=ARRAYFORMULA(IF(A5:A18="","",IFERROR((SUMIF(Monitoring_SubSLS!$B$2:$B,A5:A18,Monitoring_SubSLS!$W$2:$W)+SUMIF(Monitoring_SubSLS!$B$2:$B,A5:A18,Monitoring_SubSLS!${mon_comp_col}$2:${mon_comp_col}))/G5:G18,0)))']]},
             )
             sheets_request(
                 "PUT",
-                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{urllib.parse.quote('Rekap_KabKota!I19')}?valueInputOption=USER_ENTERED",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{urllib.parse.quote('Rekap_KabKota!K19')}?valueInputOption=USER_ENTERED",
                 token,
-                {"values": [[f'=IFERROR((M19+{kab_comp_col}19)/F19,0)']]},
+                {"values": [[f'=IFERROR((O19+{kab_comp_col}19)/G19,0)']]},
             )
         if "Rekap_Petugas" in sheet_ids:
             sheets_request(
@@ -476,7 +498,9 @@ def ingest_payload(payload):
         total_elements = int(payload.get("totalElements") or len(users))
 
     total_agg = int(payload.get("totalAggAssignments") or 0)
-    if not records and not payload.get("keep_existing_other_kabs"):
+    keep_other_kecs = bool(payload.get("keep_existing_other_kecs"))
+    keep_other_kabs = bool(payload.get("keep_existing_other_kabs"))
+    if not records and not keep_other_kabs and not keep_other_kecs:
         raise ValueError("Payload does not contain any records")
 
     ts_wib = now_wib()
@@ -492,14 +516,25 @@ def ingest_payload(payload):
 
     incoming_rows = records_to_rows(records, extra_cols, ts_str)
     fetched_kabs = sorted(payload.get("fetched_kabs") or {r[0][:4] for r in incoming_rows if len(r[0]) >= 4})
+    fetched_kecs = sorted(payload.get("fetched_kecs") or {r[0][:7] for r in incoming_rows if len(r[0]) >= 7})
     is_full_scope = bool(payload.get("is_full_scope")) or (
-        not payload.get("keep_existing_other_kabs") and (len(fetched_kabs) >= 5 or total_elements >= 350)
+        not keep_other_kabs and not keep_other_kecs and (len(fetched_kabs) >= 5 or total_elements >= 350)
     )
 
     existing_rows = [normalize_existing_row(r, extra_cols) for r in all_existing[1:] if r and str(r[0]).strip()]
     prev_row_count = len(existing_rows)
 
-    if payload.get("keep_existing_other_kabs"):
+    if keep_other_kecs:
+        fetched_kec_set = set(fetched_kecs)
+        kept_rows = [r for r in existing_rows if (r[0][:7] if len(r[0]) >= 7 else r[0]) not in fetched_kec_set]
+        final_rows = kept_rows + incoming_rows
+        total_user_count = len({r[1] for r in final_rows if r[1] and r[1] != "(Belum Assign)"})
+        sum_final = sum(int(r[4]) for r in final_rows)
+        if total_agg > 0 and sum_final == total_agg:
+            scope_status = "OK_FULL"
+        else:
+            scope_status = f"OK_HYBRID_KEC_{len(fetched_kec_set)}"
+    elif keep_other_kabs:
         fetched_set = set(fetched_kabs)
         kept_rows = [r for r in existing_rows if r[0][:4] not in fetched_set]
         final_rows = kept_rows + incoming_rows
@@ -549,12 +584,13 @@ def ingest_payload(payload):
     sum_total_sheet = sum(int(r[4]) for r in final_rows)
     effective_agg = total_agg if total_agg > 0 else sum_total_sheet
     log_user_count = total_user_count if total_user_count > 0 else total_elements
+    scope_desc = f"{len(fetched_kabs)} Kab/{len(fetched_kecs)} Kec" if keep_other_kecs else f"{len(fetched_kabs)} Kab"
 
     write_sync_log(
         spreadsheet_id,
         token,
         ts_str,
-        f"{source} ({log_user_count} PCL, {len(fetched_kabs)} Kab)",
+        f"{source} ({log_user_count} PCL, {scope_desc})",
         log_user_count,
         len(final_rows),
         effective_agg,
@@ -571,6 +607,7 @@ def ingest_payload(payload):
         "sheet_rows": len(final_rows),
         "sheet_total_assignments": sum_total_sheet,
         "fetched_kabs": fetched_kabs,
+        "fetched_kecs": fetched_kecs,
         "incoming_kabs": sorted({r[0][:4] for r in final_rows if len(r[0]) >= 4}),
         "extra_statuses": extra_cols,
         "total_agg": effective_agg,
