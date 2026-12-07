@@ -416,10 +416,10 @@ def ensure_dynamic_status_columns_all_tabs(spreadsheet_id, token, extra_cols):
         sheets_request("PUT", f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{rng}?valueInputOption=USER_ENTERED", token, {"values": mon_rows})
         add_header_and_num_fmt(sid, 0, start_idx, end_idx, 1200)
 
-    # 3. Rekap_Petugas: extra statuses start at T (idx 19), rows 1..2
+    # 3. Rekap_Petugas: extra statuses start at V (idx 21), rows 1..2
     if "Rekap_Petugas" in sheet_ids:
         sid = sheet_ids["Rekap_Petugas"]
-        start_idx = 19
+        start_idx = 21
         end_idx = start_idx + len(extra_cols)
         s_col, e_col = col_index_to_letter(start_idx), col_index_to_letter(end_idx - 1)
         pet_rows = [
@@ -438,7 +438,7 @@ def ensure_dynamic_status_columns_all_tabs(spreadsheet_id, token, extra_cols):
         comp_offset = extra_cols.index("COMPLETED BY Pengawas")
         mon_comp_col = col_index_to_letter(28 + comp_offset)
         kab_comp_col = col_index_to_letter(20 + comp_offset)
-        pet_comp_col = col_index_to_letter(19 + comp_offset)
+        pet_comp_col = col_index_to_letter(21 + comp_offset)
         if "Monitoring_SubSLS" in sheet_ids:
             sheets_request(
                 "PUT",
@@ -462,9 +462,9 @@ def ensure_dynamic_status_columns_all_tabs(spreadsheet_id, token, extra_cols):
         if "Rekap_Petugas" in sheet_ids:
             sheets_request(
                 "PUT",
-                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{urllib.parse.quote('Rekap_Petugas!J2')}?valueInputOption=USER_ENTERED",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{urllib.parse.quote('Rekap_Petugas!L2')}?valueInputOption=USER_ENTERED",
                 token,
-                {"values": [[f'=ARRAYFORMULA(IF(A2:A="","",IFERROR((N2:N+{pet_comp_col}2:{pet_comp_col})/G2:G,0)))']]},
+                {"values": [[f'=ARRAYFORMULA(IF(A2:A="","",IFERROR((P2:P+{pet_comp_col}2:{pet_comp_col})/G2:G,0)))']]},
             )
 
 

@@ -322,7 +322,11 @@ def setup_spreadsheet(create_title=None, reset_cf=True):
     pet_headers = [
         "Username / Email Pencacah (FASIH)", "Jumlah Sub-SLS", "Daftar Kode Sub-SLS",
         "Nama PPL (GSheet Alokasi)", "Nama PML (GSheet Alokasi)", "Kabupaten / Kota", "Total Assignment",
-        "Progress Pencacah", "% Progress Pencacah", "% Approved Pengawas",
+        "Progress Pencacah",
+        f'="Target Harian (Sisa "&{rem_expr}&" Hari)"',
+        "% Progress Pencacah",
+        "Target % Hari Ini",
+        "% Approved Pengawas",
         "OPEN", "DRAFT", "SUBMITTED BY Pencacah", "APPROVED BY Pengawas",
         "REJECTED BY Pengawas", "REVOKED BY Pengawas", "EDITED BY Pengawas",
         "SUBMITTED RESPONDENT", "Status Lainnya",
@@ -336,9 +340,11 @@ def setup_spreadsheet(create_title=None, reset_cf=True):
         '=ARRAYFORMULA(IF(C2:C="","",IFERROR(XLOOKUP(C2:C,Monitoring_SubSLS!$A$2:$A,Monitoring_SubSLS!$J$2:$J,""),"")))',
         '=ARRAYFORMULA(IF(C2:C="","",IFERROR(XLOOKUP(C2:C,Monitoring_SubSLS!$A$2:$A,Monitoring_SubSLS!$C$2:$C,""),"")))',
         '=ARRAYFORMULA(IF(A2:A="","",SUMIF(FASIH_Raw!$B$2:$B,A2:A,FASIH_Raw!$E$2:$E)))',
-        '=ARRAYFORMULA(IF(A2:A="","",G2:G-K2:K-L2:L))',
+        '=ARRAYFORMULA(IF(A2:A="","",G2:G-M2:M-N2:N))',
+        f'=ARRAYFORMULA(IF(A2:A="","",IF(G2:G-H2:H>0,(G2:G-H2:H)/MAX(1,{rem_expr}),0)))',
         '=ARRAYFORMULA(IF(A2:A="","",IFERROR(H2:H/G2:G,0)))',
-        '=ARRAYFORMULA(IF(A2:A="","",IFERROR(N2:N/G2:G,0)))',
+        f'=ARRAYFORMULA(IF(A2:A="","",N(G2:G)*0+{target_expr}))',
+        '=ARRAYFORMULA(IF(A2:A="","",IFERROR(P2:P/G2:G,0)))',
         '=ARRAYFORMULA(IF(A2:A="","",SUMIF(FASIH_Raw!$B$2:$B,A2:A,FASIH_Raw!$F$2:$F)))',
         '=ARRAYFORMULA(IF(A2:A="","",SUMIF(FASIH_Raw!$B$2:$B,A2:A,FASIH_Raw!$G$2:$G)))',
         '=ARRAYFORMULA(IF(A2:A="","",SUMIF(FASIH_Raw!$B$2:$B,A2:A,FASIH_Raw!$H$2:$H)))',
@@ -350,8 +356,14 @@ def setup_spreadsheet(create_title=None, reset_cf=True):
         '=ARRAYFORMULA(IF(A2:A="","",SUMIF(FASIH_Raw!$B$2:$B,A2:A,FASIH_Raw!$N$2:$N)))',
     ]
     sheet_writer.sheets_request(
+        "POST",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/{urllib.parse.quote('Rekap_Petugas!A1:Z1200')}:clear",
+        token,
+        {},
+    )
+    sheet_writer.sheets_request(
         "PUT",
-        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/{urllib.parse.quote('Rekap_Petugas!A1:S2')}?valueInputOption=USER_ENTERED",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/{urllib.parse.quote('Rekap_Petugas!A1:U2')}?valueInputOption=USER_ENTERED",
         token,
         {"values": [pet_headers, pet_formulas]},
     )
@@ -367,6 +379,12 @@ def setup_spreadsheet(create_title=None, reset_cf=True):
         {"repeatCell": {"range": {"sheetId": mon_sls_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 14, "endColumnIndex": 17}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
         {"repeatCell": {"range": {"sheetId": mon_sls_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 17, "endColumnIndex": 19}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "PERCENT", "pattern": "0.0%"}}}, "fields": "userEnteredFormat.numberFormat"}},
         {"repeatCell": {"range": {"sheetId": mon_sls_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 19, "endColumnIndex": 28}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
+        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": 0, "endColumnIndex": 21}, "cell": {"userEnteredFormat": {"backgroundColor": navy, "textFormat": {"foregroundColor": {"red": 1, "green": 1, "blue": 1}, "bold": True}, "horizontalAlignment": "CENTER", "wrapStrategy": "WRAP"}}, "fields": "userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,wrapStrategy)"}},
+        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 1, "endColumnIndex": 2}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
+        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 6, "endColumnIndex": 8}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
+        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 8, "endColumnIndex": 9}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.0"}}}, "fields": "userEnteredFormat.numberFormat"}},
+        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 9, "endColumnIndex": 12}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "PERCENT", "pattern": "0.0%"}}}, "fields": "userEnteredFormat.numberFormat"}},
+        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 12, "endColumnIndex": 21}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
     ]
     if reset_cf:
         for title in ("Rekap_KabKota", "Monitoring_SubSLS", "Rekap_Petugas"):
@@ -418,7 +436,7 @@ def setup_spreadsheet(create_title=None, reset_cf=True):
     reqs.append({
         "addConditionalFormatRule": {
             "rule": {
-                "ranges": [{"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 0, "endColumnIndex": 25}],
+                "ranges": [{"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 0, "endColumnIndex": 30}],
                 "booleanRule": {
                     "condition": {"type": "CUSTOM_FORMULA", "values": [{"userEnteredValue": '=$A2="(Belum Assign)"'}]},
                     "format": {"backgroundColor": WARN_ORANGE_BG, "textFormat": {"bold": True, "foregroundColor": WARN_ORANGE_FG}},
@@ -427,7 +445,7 @@ def setup_spreadsheet(create_title=None, reset_cf=True):
             "index": 0,
         }
     })
-    reqs.extend(make_cf_rules(rekap_pet_id, 1, 1200, 30, 2, "I", "J", target_expr))
+    reqs.extend(make_cf_rules(rekap_pet_id, 1, 1200, 30, 2, "J", "L", target_expr))
 
     sheet_writer.sheets_request("POST", f"https://sheets.googleapis.com/v4/spreadsheets/{sid}:batchUpdate", token, {"requests": reqs})
     extra_cols, _, _, _ = sheet_writer.fetch_existing_fasih_raw_stats(sid, token)
