@@ -357,7 +357,7 @@ def setup_spreadsheet(create_title=None, reset_cf=True):
     ]
     sheet_writer.sheets_request(
         "POST",
-        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/{urllib.parse.quote('Rekap_Petugas!A1:Z1200')}:clear",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/{urllib.parse.quote('Rekap_Petugas!A1:Z1500')}:clear",
         token,
         {},
     )
@@ -376,15 +376,15 @@ def setup_spreadsheet(create_title=None, reset_cf=True):
         {"repeatCell": {"range": {"sheetId": rekap_kab_id, "startRowIndex": 4, "endRowIndex": 19, "startColumnIndex": 9, "endColumnIndex": 11}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "PERCENT", "pattern": "0.0%"}}}, "fields": "userEnteredFormat.numberFormat"}},
         {"repeatCell": {"range": {"sheetId": rekap_kab_id, "startRowIndex": 4, "endRowIndex": 19, "startColumnIndex": 11, "endColumnIndex": 20}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
         {"repeatCell": {"range": {"sheetId": mon_sls_id, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": 0, "endColumnIndex": 28}, "cell": {"userEnteredFormat": {"backgroundColor": navy, "textFormat": {"foregroundColor": {"red": 1, "green": 1, "blue": 1}, "bold": True}, "horizontalAlignment": "CENTER", "wrapStrategy": "WRAP"}}, "fields": "userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,wrapStrategy)"}},
-        {"repeatCell": {"range": {"sheetId": mon_sls_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 14, "endColumnIndex": 17}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
-        {"repeatCell": {"range": {"sheetId": mon_sls_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 17, "endColumnIndex": 19}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "PERCENT", "pattern": "0.0%"}}}, "fields": "userEnteredFormat.numberFormat"}},
-        {"repeatCell": {"range": {"sheetId": mon_sls_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 19, "endColumnIndex": 28}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
+        {"repeatCell": {"range": {"sheetId": mon_sls_id, "startRowIndex": 1, "endRowIndex": 1500, "startColumnIndex": 14, "endColumnIndex": 17}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
+        {"repeatCell": {"range": {"sheetId": mon_sls_id, "startRowIndex": 1, "endRowIndex": 1500, "startColumnIndex": 17, "endColumnIndex": 19}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "PERCENT", "pattern": "0.0%"}}}, "fields": "userEnteredFormat.numberFormat"}},
+        {"repeatCell": {"range": {"sheetId": mon_sls_id, "startRowIndex": 1, "endRowIndex": 1500, "startColumnIndex": 19, "endColumnIndex": 28}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
         {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": 0, "endColumnIndex": 21}, "cell": {"userEnteredFormat": {"backgroundColor": navy, "textFormat": {"foregroundColor": {"red": 1, "green": 1, "blue": 1}, "bold": True}, "horizontalAlignment": "CENTER", "wrapStrategy": "WRAP"}}, "fields": "userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,wrapStrategy)"}},
-        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 1, "endColumnIndex": 2}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
-        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 6, "endColumnIndex": 8}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
-        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 8, "endColumnIndex": 9}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.0"}}}, "fields": "userEnteredFormat.numberFormat"}},
-        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 9, "endColumnIndex": 12}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "PERCENT", "pattern": "0.0%"}}}, "fields": "userEnteredFormat.numberFormat"}},
-        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 12, "endColumnIndex": 21}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
+        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1500, "startColumnIndex": 1, "endColumnIndex": 2}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
+        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1500, "startColumnIndex": 6, "endColumnIndex": 8}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
+        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1500, "startColumnIndex": 8, "endColumnIndex": 9}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.0"}}}, "fields": "userEnteredFormat.numberFormat"}},
+        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1500, "startColumnIndex": 9, "endColumnIndex": 12}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "PERCENT", "pattern": "0.0%"}}}, "fields": "userEnteredFormat.numberFormat"}},
+        {"repeatCell": {"range": {"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1500, "startColumnIndex": 12, "endColumnIndex": 21}, "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}}, "fields": "userEnteredFormat.numberFormat"}},
     ]
     if reset_cf:
         for title in ("Rekap_KabKota", "Monitoring_SubSLS", "Rekap_Petugas"):
@@ -422,7 +422,7 @@ def setup_spreadsheet(create_title=None, reset_cf=True):
     reqs.append({
         "addConditionalFormatRule": {
             "rule": {
-                "ranges": [{"sheetId": mon_sls_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 15, "endColumnIndex": 16}],
+                "ranges": [{"sheetId": mon_sls_id, "startRowIndex": 1, "endRowIndex": 1500, "startColumnIndex": 15, "endColumnIndex": 16}],
                 "booleanRule": {
                     "condition": {"type": "CUSTOM_FORMULA", "values": [{"userEnteredValue": '=AND($A2<>"",P2>0)'}]},
                     "format": {"backgroundColor": WARN_ORANGE_BG, "textFormat": {"bold": True, "foregroundColor": WARN_ORANGE_FG}},
@@ -431,12 +431,12 @@ def setup_spreadsheet(create_title=None, reset_cf=True):
             "index": 0,
         }
     })
-    reqs.extend(make_cf_rules(mon_sls_id, 1, 1200, 30, 2, "R", "S", target_expr))
+    reqs.extend(make_cf_rules(mon_sls_id, 1, 1500, 30, 2, "R", "S", target_expr))
 
     reqs.append({
         "addConditionalFormatRule": {
             "rule": {
-                "ranges": [{"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1200, "startColumnIndex": 0, "endColumnIndex": 30}],
+                "ranges": [{"sheetId": rekap_pet_id, "startRowIndex": 1, "endRowIndex": 1500, "startColumnIndex": 0, "endColumnIndex": 30}],
                 "booleanRule": {
                     "condition": {"type": "CUSTOM_FORMULA", "values": [{"userEnteredValue": '=$A2="(Belum Assign)"'}]},
                     "format": {"backgroundColor": WARN_ORANGE_BG, "textFormat": {"bold": True, "foregroundColor": WARN_ORANGE_FG}},
@@ -445,7 +445,7 @@ def setup_spreadsheet(create_title=None, reset_cf=True):
             "index": 0,
         }
     })
-    reqs.extend(make_cf_rules(rekap_pet_id, 1, 1200, 30, 2, "J", "L", target_expr))
+    reqs.extend(make_cf_rules(rekap_pet_id, 1, 1500, 30, 2, "J", "L", target_expr))
 
     sheet_writer.sheets_request("POST", f"https://sheets.googleapis.com/v4/spreadsheets/{sid}:batchUpdate", token, {"requests": reqs})
     extra_cols, _, _, _ = sheet_writer.fetch_existing_fasih_raw_stats(sid, token)

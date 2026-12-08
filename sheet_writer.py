@@ -414,7 +414,7 @@ def ensure_dynamic_status_columns_all_tabs(spreadsheet_id, token, extra_cols):
         ]
         rng = urllib.parse.quote(f"Monitoring_SubSLS!{s_col}1:{e_col}2")
         sheets_request("PUT", f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{rng}?valueInputOption=USER_ENTERED", token, {"values": mon_rows})
-        add_header_and_num_fmt(sid, 0, start_idx, end_idx, 1200)
+        add_header_and_num_fmt(sid, 0, start_idx, end_idx, 1500)
 
     # 3. Rekap_Petugas: extra statuses start at V (idx 21), rows 1..2
     if "Rekap_Petugas" in sheet_ids:
@@ -428,7 +428,7 @@ def ensure_dynamic_status_columns_all_tabs(spreadsheet_id, token, extra_cols):
         ]
         rng = urllib.parse.quote(f"Rekap_Petugas!{s_col}1:{e_col}2")
         sheets_request("PUT", f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{rng}?valueInputOption=USER_ENTERED", token, {"values": pet_rows})
-        add_header_and_num_fmt(sid, 0, start_idx, end_idx, 1200)
+        add_header_and_num_fmt(sid, 0, start_idx, end_idx, 1500)
 
     if fmt_reqs:
         sheets_request("POST", f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}:batchUpdate", token, {"requests": fmt_reqs})

@@ -252,6 +252,25 @@ def run_vpn_ping(conn, force=False):
         print(f"[vpn-ping] {ts_str} | DOWN ({e})", flush=True)
 
 
+def fetch_myinfo_scope(cfg, conn):
+    """Detect whether the current FASIH cookie is Province-wide or restricted to specific 4-digit Kab codes."""
+    resp = curl_get_json(cfg, f"/app/api/survey/api/v1/users/myinfo?surveyPeriodId={cfg['survey_period_id']}", conn)
+    d = resp.get("data") or {}
+    username = str(d.get("username") or "").strip()
+    role_desc = str((d.get("surveyRole") or {}).get("description") or "").strip()
+    codes = {str(x).strip() for x in (d.get("regionId") or []) if str(x).strip()}
+    for alloc in d.get("allocations") or []:
+        if alloc.get("active"):
+            pr = str(alloc.get("parentRegionCode") or "").strip()
+            if pr:
+                codes.add(pr)
+    has_prov = any(len(c) == 2 for c in codes)
+    kab_codes = sorted(c for c in codes if len(c) == 4)
+    scoped_kabs = [] if (has_prov or not kab_codes) else kab_codes
+    desc = f"{username or 'unknown'} ({role_desc or 'unknown'}, codes={sorted(codes)})"
+    return scoped_kabs, desc
+
+
 def run_keepalive(conn, force=False):
     cfg = sheet_writer.load_config()
     today_str = sheet_writer.now_wib().strftime("%Y-%m-%d")
@@ -260,6 +279,8 @@ def run_keepalive(conn, force=False):
         return
     try:
         check_proxy_tcp(*conn)
+        curl_post_json(cfg, "/app/api/survey/api/v1/users/check-user", {}, conn=conn)
+        curl_get_json(cfg, f"/app/api/survey/api/v1/users/myinfo?surveyPeriodId={cfg['survey_period_id']}", conn=conn)
         agg = fetch_aggregation(cfg, conn)
         total_agg = sum(int(x.get("docCount") or 0) for x in (agg.get("searchAggregation") or []))
         print(f"[keepalive] OK at {sheet_writer.now_wib().strftime('%Y-%m-%d %H:%M:%S WIB')} | total_agg={total_agg}", flush=True)
@@ -769,9 +790,15 @@ def run_sync(conn, force=False, if_needed=False, full=False):
 
     try:
         check_proxy_tcp(*conn)
-        group_id, region1_id, _, kabs = discover_region_context(cfg, conn)
+        scoped_kabs, acct_desc = fetch_myinfo_scope(cfg, conn)
+        print(f"[+] Account scope: {acct_desc}", flush=True)
+        if scoped_kabs:
+            print(f"[!] Warning: Cookie scope restricted to Kab {scoped_kabs}; preserving other Kab/Kota in Sheet.", flush=True)
 
-        # Phase 1 Audit: 1 call report-user-assignment (region1Id) + 14 real-time dt-agg calls (no cache lag)
+        group_id, region1_id, _, all_kabs = discover_region_context(cfg, conn)
+        kabs = [k for k in all_kabs if str(k["fullCode"]) in scoped_kabs] if scoped_kabs else all_kabs
+
+        # Phase 1 Audit: 1 call report-user-assignment (region1Id) + real-time dt-agg calls (no cache lag)
         off_rua_kabs = fetch_report_breakdown(cfg, conn, "report-user-assignment", region1_id)
         off_dt_kabs = {}
         for kab in kabs:
@@ -780,16 +807,27 @@ def run_sync(conn, force=False, if_needed=False, full=False):
             off_dt_kabs[kc] = fetch_kab_aggregation(cfg, conn, region1_id, str(kab["id"]))
 
         total_agg = sum(v[0] for v in off_dt_kabs.values())
-        have_not_assigned = sum(int(v.get("have-not-assigned", 0)) for v in off_rua_kabs.values())
-        total_assigned = sum(int(v.get("assigned", 0)) for v in off_rua_kabs.values())
+        have_not_assigned = sum(
+            int(off_rua_kabs.get(str(k["fullCode"]), {}).get("have-not-assigned", 0)) for k in kabs
+        )
+        total_assigned = sum(
+            int(off_rua_kabs.get(str(k["fullCode"]), {}).get("assigned", 0)) for k in kabs
+        )
         print(
-            f"[+] Phase 1 Real-Time Audit: total_agg={total_agg}, assigned={total_assigned}, "
+            f"[+] Phase 1 Real-Time Audit ({len(kabs)} Kab): total_agg={total_agg}, assigned={total_assigned}, "
             f"have_not_assigned={have_not_assigned}",
             flush=True,
         )
 
         token = google_auth.get_google_access_token()
         _, _, sheet_by_kab, sheet_by_kec = sheet_writer.fetch_existing_fasih_raw_stats(cfg["spreadsheet_id"], token)
+
+        non_zero_kabs = [kc for kc, (tot, _) in off_dt_kabs.items() if tot > 0]
+        if not scoped_kabs and len(sheet_by_kab) >= 10 and len(non_zero_kabs) <= 3:
+            raise PermissionError(
+                f"Cookie scope unexpectedly restricted ({acct_desc}): only sees non-zero Kabs {non_zero_kabs}; "
+                "aborting to prevent overwriting other Kab/Kota."
+            )
 
         kabs_to_fetch = []
         skipped_kabs = []
@@ -816,11 +854,11 @@ def run_sync(conn, force=False, if_needed=False, full=False):
 
         if not kabs_to_fetch:
             total_sheet = sum(v.get("total", 0) for v in sheet_by_kab.values())
-            print(f"[✓] All 14 Kab/Kota already match FASIH 100% ({total_sheet}/{total_agg}). Recording audit sync.", flush=True)
+            print(f"[✓] Audited Kab/Kota already match FASIH 100% ({total_sheet}). Recording audit sync.", flush=True)
             payload = {
                 "source": source_name,
                 "surveyPeriodId": cfg["survey_period_id"],
-                "totalAggAssignments": total_agg,
+                "totalAggAssignments": 0 if scoped_kabs else total_agg,
                 "assignments": [],
                 "fetched_kabs": [],
                 "fetched_kecs": [],
@@ -831,7 +869,7 @@ def run_sync(conn, force=False, if_needed=False, full=False):
             fetched_assignments = []
             fetched_kabs = []
             fetched_kecs = []
-            all_kabs_full = (len(skipped_kabs) == 0)
+            all_kabs_full = (not scoped_kabs) and (len(skipped_kabs) == 0)
 
             for kab, reason in kabs_to_fetch:
                 kab_code = str(kab["fullCode"])
@@ -854,22 +892,24 @@ def run_sync(conn, force=False, if_needed=False, full=False):
                 if not kab_was_full:
                     all_kabs_full = False
 
-            latest_agg = fetch_aggregation(cfg, conn)
-            latest_total = sum(int(x.get("docCount") or 0) for x in (latest_agg.get("searchAggregation") or []))
-            if latest_total > 0:
-                total_agg = latest_total
+            if not scoped_kabs:
+                latest_agg = fetch_aggregation(cfg, conn)
+                latest_total = sum(int(x.get("docCount") or 0) for x in (latest_agg.get("searchAggregation") or []))
+                if latest_total > 0:
+                    total_agg = latest_total
 
             payload = {
                 "source": source_name,
                 "surveyPeriodId": cfg["survey_period_id"],
-                "totalAggAssignments": total_agg,
+                "totalAggAssignments": 0 if scoped_kabs else total_agg,
                 "assignments": fetched_assignments,
                 "fetched_kabs": fetched_kabs,
                 "fetched_kecs": fetched_kecs,
                 "keep_existing_other_kecs": not all_kabs_full,
                 "is_full_scope": all_kabs_full,
-                "have_not_assigned": have_not_assigned,
             }
+            if not scoped_kabs:
+                payload["have_not_assigned"] = have_not_assigned
 
         summary = sheet_writer.ingest_payload(payload)
         print(f"[✓] Sync complete: {json.dumps(summary)}", flush=True)
