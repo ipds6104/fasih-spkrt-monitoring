@@ -4,8 +4,10 @@ cookie.txt
 cookiejar.txt
 .cookie_hash
 .vpn_state
+.keepalive_state
 last_sync.json
 sync.log
+keepalive.log
 vpn_ping.log
 .env
 .env.*

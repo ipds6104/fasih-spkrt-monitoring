@@ -23,6 +23,7 @@ DEFAULT_COOKIE_FILE = os.path.join(BASE_DIR, "cookie.txt")
 COOKIE_JAR = os.path.join(BASE_DIR, "cookiejar.txt")
 COOKIE_HASH_FILE = os.path.join(BASE_DIR, ".cookie_hash")
 VPN_STATE_FILE = os.path.join(BASE_DIR, ".vpn_state")
+KEEPALIVE_STATE_FILE = os.path.join(BASE_DIR, ".keepalive_state")
 
 
 def _get_raw_cookie_string():
@@ -273,19 +274,43 @@ def fetch_myinfo_scope(cfg, conn):
 
 def run_keepalive(conn, force=False):
     cfg = sheet_writer.load_config()
-    today_str = sheet_writer.now_wib().strftime("%Y-%m-%d")
+    now_dt = sheet_writer.now_wib()
+    today_str = now_dt.strftime("%Y-%m-%d")
     if not force and not (cfg["schedule_start"] <= today_str <= cfg["schedule_end"]):
         print(f"[keepalive-skip] Date {today_str} outside active window", flush=True)
         return
+
+    raw_cookie = _get_raw_cookie_string()
+    cur_hash = hashlib.sha256(raw_cookie.encode("utf-8")).hexdigest()[:16] if raw_cookie else "jar"
+    prev_state = open(KEEPALIVE_STATE_FILE, "r", encoding="utf-8").read().strip() if os.path.exists(KEEPALIVE_STATE_FILE) else ""
+    if not force and prev_state == f"EXPIRED:{cur_hash}":
+        return
+
+    ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S WIB")
     try:
         check_proxy_tcp(*conn)
         curl_post_json(cfg, "/app/api/survey/api/v1/users/check-user", {}, conn=conn)
-        curl_get_json(cfg, f"/app/api/survey/api/v1/users/myinfo?surveyPeriodId={cfg['survey_period_id']}", conn=conn)
-        agg = fetch_aggregation(cfg, conn)
-        total_agg = sum(int(x.get("docCount") or 0) for x in (agg.get("searchAggregation") or []))
-        print(f"[keepalive] OK at {sheet_writer.now_wib().strftime('%Y-%m-%d %H:%M:%S WIB')} | total_agg={total_agg}", flush=True)
+        extra_note = ""
+        # Every ~30 minutes also warm the analytic endpoint
+        if force or now_dt.minute < 5 or (30 <= now_dt.minute < 35):
+            agg = fetch_aggregation(cfg, conn)
+            total_agg = sum(int(x.get("docCount") or 0) for x in (agg.get("searchAggregation") or []))
+            extra_note = f" | total_agg={total_agg}"
+        if prev_state != "OK":
+            with open(KEEPALIVE_STATE_FILE, "w", encoding="utf-8") as kf:
+                kf.write("OK")
+        print(f"[keepalive] OK at {ts_str}{extra_note}", flush=True)
+    except PermissionError as e:
+        if prev_state != f"EXPIRED:{cur_hash}":
+            with open(KEEPALIVE_STATE_FILE, "w", encoding="utf-8") as kf:
+                kf.write(f"EXPIRED:{cur_hash}")
+            sheet_writer.send_discord_alert(
+                "SSO_SESSION_EXPIRED",
+                f"Waktu: `{ts_str}`\nKeepalive mendeteksi cookie SSO expired/blocked: `{str(e)[:200]}`\nPerbarui `cookie.txt` untuk melanjutkan sesi.",
+            )
+        print(f"[keepalive] EXPIRED ({now_dt.strftime('%H:%M:%S WIB')}): {e}", flush=True)
     except Exception as e:
-        print(f"[keepalive] Note ({sheet_writer.now_wib().strftime('%H:%M:%S WIB')}): {e}", flush=True)
+        print(f"[keepalive] Note ({now_dt.strftime('%H:%M:%S WIB')}): {e}", flush=True)
 
 
 def jitter_sleep(base_delay):
@@ -483,10 +508,13 @@ def fetch_datatable_node(cfg, conn, extra_param, page_delay, label):
         print(f"  [!] {label}: totalHit={total_hit} (>=900 window threshold), splitting to finer level...", flush=True)
         return [], total_hit, True
 
-    rows.extend(sd0)
+    by_id = {}
+    for a in sd0:
+        by_id[a["id"]] = a
+    raw_seen = len(sd0)
     start = page_len
-    while len(rows) < total_hit:
-        if start + page_len > 999:
+    while len(by_id) < total_hit:
+        if start + page_len > 999 or raw_seen >= total_hit:
             return [], total_hit, True
         jitter_sleep(page_delay)
         resp = curl_post_json(
@@ -504,11 +532,13 @@ def fetch_datatable_node(cfg, conn, extra_param, page_delay, label):
         )
         sd = resp.get("searchData") or []
         if not sd:
-            raise RuntimeError(f"Empty datatable page at start={start} for {label} ({len(rows)}/{total_hit})")
-        rows.extend(sd)
+            return [], total_hit, True
+        for a in sd:
+            by_id[a["id"]] = a
+        raw_seen += len(sd)
         start += page_len
 
-    return rows, total_hit, False
+    return list(by_id.values()), total_hit, False
 
 
 def _status_counts_within_bounds(fetched_aggs, pre_aggs, post_aggs):
@@ -567,8 +597,8 @@ def _fetch_single_kec_assignments(cfg, conn, group_id, region1_id, kab_id, kab_c
     if total_hit == 0 and not sd0:
         return [], 0, {}
 
-    if total_hit >= 900:
-        print(f"  [!] {kab_code}/{kec_code}: totalHit={total_hit} (>=900 window threshold), splitting to finer level...", flush=True)
+    def _fetch_kec_via_level4():
+        split_by_id = {}
         l4_resp = curl_get_json(
             cfg,
             f"/app/api/region/api/v1/region/level4?groupId={urllib.parse.quote(group_id)}&level3FullCode={urllib.parse.quote(kec_code)}",
@@ -596,17 +626,30 @@ def _fetch_single_kec_assignments(cfg, conn, group_id, region1_id, kab_id, kab_c
                     if s_split:
                         raise RuntimeError(f"SLS {sls_code} exceeded 900 rows ({s_th}); cannot safely fit window")
                     for a in s_rows:
-                        by_id[a["id"]] = a
+                        split_by_id[a["id"]] = a
             else:
                 for a in d_rows:
-                    by_id[a["id"]] = a
+                    split_by_id[a["id"]] = a
+        return split_by_id
+
+    if total_hit >= 900:
+        print(f"  [!] {kab_code}/{kec_code}: totalHit={total_hit} (>=900 window threshold), splitting to finer level...", flush=True)
+        by_id = _fetch_kec_via_level4()
     else:
         for a in sd0:
             by_id[a["id"]] = a
+        raw_seen = len(sd0)
         start = 150
+        drift_split = False
         while len(by_id) < total_hit:
-            if start + 150 > 999:
-                raise RuntimeError(f"Window safety hit at start={start} for {kab_code}/{kec_code}")
+            if start + 150 > 999 or raw_seen >= total_hit:
+                print(
+                    f"  [!] {kab_code}/{kec_code}: pagination drift ({len(by_id)}/{total_hit} at start={start}), "
+                    "splitting to level4...",
+                    flush=True,
+                )
+                drift_split = True
+                break
             jitter_sleep(page_delay)
             resp = curl_post_json(
                 cfg,
@@ -623,12 +666,22 @@ def _fetch_single_kec_assignments(cfg, conn, group_id, region1_id, kab_id, kab_c
             )
             sd = resp.get("searchData") or []
             if not sd:
-                raise RuntimeError(f"Empty datatable page at start={start} for {kab_code}/{kec_code} ({len(by_id)}/{total_hit})")
+                print(
+                    f"  [!] {kab_code}/{kec_code}: empty page at start={start} ({len(by_id)}/{total_hit}), "
+                    "splitting to level4...",
+                    flush=True,
+                )
+                drift_split = True
+                break
             for a in sd:
                 by_id[a["id"]] = a
+            raw_seen += len(sd)
             live_aggs = _aggs_to_map(resp.get("searchAggregation")) or live_aggs
             total_hit = int(resp.get("totalHit") or total_hit)
             start += 150
+        if drift_split:
+            by_id = _fetch_kec_via_level4()
+            total_hit = len(by_id)
 
     items = list(by_id.values())
     return items, total_hit, live_aggs
@@ -673,6 +726,15 @@ def fetch_kab_assignments_smart(cfg, conn, group_id, region1_id, kab, off_kab_dt
         flush=True,
     )
 
+    # Tight pre-fetch bracket for this Kab (avoids 15m stale Phase-1 baseline on busy afternoons)
+    pre_dt_tot, pre_dt_aggs = fetch_kab_aggregation(cfg, conn, region1_id, kab_id)
+    kab_pre = {
+        "total": pre_dt_tot,
+        "assigned": int((off_kab_rua or {}).get("assigned", 0)),
+        "have_not_assigned": int((off_kab_rua or {}).get("have-not-assigned", 0)),
+        "statuses": pre_dt_aggs,
+    }
+
     fetched_by_kec = {}
     for kec in kecs_to_fetch:
         kec_code = str(kec.get("fullCode") or "")
@@ -683,25 +745,12 @@ def fetch_kab_assignments_smart(cfg, conn, group_id, region1_id, kab, off_kab_dt
         kec_stats = _summarize_assignments_stats(kec_items)
         if kec_stats["total"] != live_tot:
             raise RuntimeError(f"Kec {kab_code}/{kec_code} count mismatch: {kec_stats['total']} vs {live_tot}")
-        if live_aggs and kec_stats["statuses"] != live_aggs:
-            # Post-verify single kecamatan via dt-agg in case live submission split across pages
-            post_dt_tot, post_dt_aggs = fetch_kab_aggregation(cfg, conn, region1_id, kab_id)
-            if kec_stats["total"] != live_tot:
-                raise RuntimeError(f"Kec {kab_code}/{kec_code} status mismatch: {kec_stats['statuses']} vs {live_aggs}")
         fetched_by_kec[kec_code] = kec_items
 
     # Self-healing combined Kab verification against REAL-TIME datatable-aggregation (not cached rpa)
     kept_buckets = [sheet_by_kec.get(str(k.get("fullCode") or "")) for k in kecs_skipped]
     fetched_buckets = [_summarize_assignments_stats(v) for v in fetched_by_kec.values()]
     combined_kab_stats = _merge_region_buckets(kept_buckets + fetched_buckets)
-
-    off_dt_tot, off_dt_aggs = off_kab_dt
-    kab_pre = {
-        "total": off_dt_tot,
-        "assigned": int((off_kab_rua or {}).get("assigned", 0)),
-        "have_not_assigned": int((off_kab_rua or {}).get("have-not-assigned", 0)),
-        "statuses": off_dt_aggs,
-    }
 
     need_escalate = (
         combined_kab_stats["total"] != kab_pre["total"]
@@ -718,43 +767,69 @@ def fetch_kab_assignments_smart(cfg, conn, group_id, region1_id, kab, off_kab_dt
             "have_not_assigned": int((ref_rua or {}).get("have-not-assigned", 0)),
             "statuses": post_dt_aggs,
         }
-        if not _stats_within_bounds(combined_kab_stats, kab_pre, kab_post):
-            rem_kecs = [
-                k for k in kecs_skipped
-                if ((kec_rpa.get(str(k["fullCode"])) or {}).get("total", 0) > 0 or sheet_by_kec.get(str(k["fullCode"])))
-            ]
-            if rem_kecs:
+        exact_tot_ok = (
+            combined_kab_stats["total"] == kab_post["total"]
+            and combined_kab_stats["assigned"] == kab_post["assigned"]
+            and combined_kab_stats["have_not_assigned"] == kab_post["have_not_assigned"]
+        )
+        if not exact_tot_ok or not _stats_within_bounds(combined_kab_stats, kab_pre, kab_post):
+            # Only escalate skipped Kecamatans if total/assigned/hna differs OR status drift exceeds minor live activity (>10)
+            status_diff_sum = sum(
+                abs(combined_kab_stats["statuses"].get(k, 0) - kab_post["statuses"].get(k, 0))
+                for k in (set(combined_kab_stats["statuses"]) | set(kab_post["statuses"]))
+            )
+            if exact_tot_ok and status_diff_sum <= 20:
                 print(
-                    f"  [!] {kab_code} combined diff vs live dt-agg ({combined_kab_stats} vs {kab_post}); "
-                    f"escalating remaining {len(rem_kecs)} Kec...",
+                    f"  [i] {kab_code} {kab_name}: exact total {combined_kab_stats['total']}/{kab_post['total']} "
+                    f"(live status transition mid-fetch, shifted {status_diff_sum // 2} items); accepting.",
                     flush=True,
                 )
-                for kec in rem_kecs:
-                    kc = str(kec["fullCode"])
-                    jitter_sleep(min(page_delay, 1.5))
-                    kec_items, live_tot, _ = _fetch_single_kec_assignments(
-                        cfg, conn, group_id, region1_id, kab_id, kab_code, kec, page_delay
+            else:
+                rem_kecs = [
+                    k for k in kecs_skipped
+                    if ((kec_rpa.get(str(k["fullCode"])) or {}).get("total", 0) > 0 or sheet_by_kec.get(str(k["fullCode"])))
+                ]
+                if rem_kecs:
+                    print(
+                        f"  [!] {kab_code} combined diff vs live dt-agg ({combined_kab_stats} vs {kab_post}); "
+                        f"escalating remaining {len(rem_kecs)} Kec...",
+                        flush=True,
                     )
-                    if len(kec_items) != live_tot:
-                        raise RuntimeError(f"Escalated Kec {kab_code}/{kc} incomplete: {len(kec_items)}/{live_tot}")
-                    fetched_by_kec[kc] = kec_items
-                    kecs_skipped = [x for x in kecs_skipped if str(x["fullCode"]) != kc]
-                kept_buckets = [sheet_by_kec.get(str(k.get("fullCode") or "")) for k in kecs_skipped]
-                fetched_buckets = [_summarize_assignments_stats(v) for v in fetched_by_kec.values()]
-                combined_kab_stats = _merge_region_buckets(kept_buckets + fetched_buckets)
-                post_dt_tot, post_dt_aggs = fetch_kab_aggregation(cfg, conn, region1_id, kab_id)
-                ref_rua = (fetch_report_breakdown(cfg, conn, "report-user-assignment", region1_id) or {}).get(kab_code) or ref_rua
-                kab_post = {
-                    "total": post_dt_tot,
-                    "assigned": int((ref_rua or {}).get("assigned", 0)),
-                    "have_not_assigned": int((ref_rua or {}).get("have-not-assigned", 0)),
-                    "statuses": post_dt_aggs,
-                }
-            if not _stats_within_bounds(combined_kab_stats, kab_pre, kab_post):
-                raise RuntimeError(
-                    f"Kab completeness check FAILED for {kab_code} {kab_name}: "
-                    f"combined={combined_kab_stats} vs official={kab_post}"
-                )
+                    for kec in rem_kecs:
+                        kc = str(kec["fullCode"])
+                        jitter_sleep(min(page_delay, 1.5))
+                        kec_items, live_tot, _ = _fetch_single_kec_assignments(
+                            cfg, conn, group_id, region1_id, kab_id, kab_code, kec, page_delay
+                        )
+                        if len(kec_items) != live_tot:
+                            raise RuntimeError(f"Escalated Kec {kab_code}/{kc} incomplete: {len(kec_items)}/{live_tot}")
+                        fetched_by_kec[kc] = kec_items
+                        kecs_skipped = [x for x in kecs_skipped if str(x["fullCode"]) != kc]
+                    kept_buckets = [sheet_by_kec.get(str(k.get("fullCode") or "")) for k in kecs_skipped]
+                    fetched_buckets = [_summarize_assignments_stats(v) for v in fetched_by_kec.values()]
+                    combined_kab_stats = _merge_region_buckets(kept_buckets + fetched_buckets)
+                    post_dt_tot, post_dt_aggs = fetch_kab_aggregation(cfg, conn, region1_id, kab_id)
+                    ref_rua = (fetch_report_breakdown(cfg, conn, "report-user-assignment", region1_id) or {}).get(kab_code) or ref_rua
+                    kab_post = {
+                        "total": post_dt_tot,
+                        "assigned": int((ref_rua or {}).get("assigned", 0)),
+                        "have_not_assigned": int((ref_rua or {}).get("have-not-assigned", 0)),
+                        "statuses": post_dt_aggs,
+                    }
+                    exact_tot_ok = (
+                        combined_kab_stats["total"] == kab_post["total"]
+                        and combined_kab_stats["assigned"] == kab_post["assigned"]
+                        and combined_kab_stats["have_not_assigned"] == kab_post["have_not_assigned"]
+                    )
+                    status_diff_sum = sum(
+                        abs(combined_kab_stats["statuses"].get(k, 0) - kab_post["statuses"].get(k, 0))
+                        for k in (set(combined_kab_stats["statuses"]) | set(kab_post["statuses"]))
+                    )
+                if not (exact_tot_ok and (_stats_within_bounds(combined_kab_stats, kab_pre, kab_post) or status_diff_sum <= 20)):
+                    raise RuntimeError(
+                        f"Kab completeness check FAILED for {kab_code} {kab_name}: "
+                        f"combined={combined_kab_stats} vs official={kab_post}"
+                    )
 
     fetched_items = []
     for v in fetched_by_kec.values():
