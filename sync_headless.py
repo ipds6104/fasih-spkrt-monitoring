@@ -24,6 +24,7 @@ COOKIE_JAR = os.path.join(BASE_DIR, "cookiejar.txt")
 COOKIE_HASH_FILE = os.path.join(BASE_DIR, ".cookie_hash")
 VPN_STATE_FILE = os.path.join(BASE_DIR, ".vpn_state")
 KEEPALIVE_STATE_FILE = os.path.join(BASE_DIR, ".keepalive_state")
+PENCACAH_MAP_FILE = os.path.join(BASE_DIR, "pencacah_user_map.json")
 
 
 def _get_raw_cookie_string():
@@ -129,7 +130,7 @@ def _curl_json_request(cfg, method, endpoint, conn, payload=None, referer=None, 
     curl_bin = get_curl_bin()
 
     rate_backoffs = [10, 20, 35, 60]
-    net_backoffs = [5, 10]
+    net_backoffs = [5, 10, 20, 30]
     rate_idx = 0
     net_idx = 0
 
@@ -843,6 +844,141 @@ def fetch_kab_assignments_smart(cfg, conn, group_id, region1_id, kab, off_kab_dt
     return fetched_items, fetched_kec_codes, len(kecs_skipped) == 0
 
 
+def _extract_pencacah_uids_and_known_names(assignments):
+    """Collect all Pencacah userIds (plus their kab codes) from assignmentResponsibility and visible Pencacah rows."""
+    needed_uids = set()
+    uid_to_kab = {}
+    direct_map = {}
+    for a in assignments:
+        reg = a.get("region") or {}
+        kab_code = str((((reg.get("level1") or {}).get("level2") or {}).get("fullCode")) or "").strip()
+        if not kab_code:
+            ident = str(a.get("codeIdentity") or "").strip()
+            kab_code = ident[:4] if len(ident) >= 4 else ""
+        cur_uid = str(a.get("currentUserId") or "").strip()
+        cur_user = str(a.get("currentUserUsername") or "").strip()
+        cur_role = str(a.get("currentUserSurveyRoleName") or "").strip().lower()
+        if cur_uid and cur_user and (bool(a.get("currentUserSurveyRoleIsPencacah")) or cur_role == "pencacah"):
+            direct_map[cur_uid] = cur_user
+        for ar in (a.get("assignmentResponsibility") or []):
+            if not isinstance(ar, dict):
+                continue
+            if bool(ar.get("currentSurveyRoleIsPencacah")) or str(ar.get("currentSurveyRoleName") or "").strip().lower() == "pencacah":
+                p_uid = str(ar.get("currentUserId") or "").strip()
+                if p_uid:
+                    needed_uids.add(p_uid)
+                    if kab_code:
+                        uid_to_kab[p_uid] = kab_code
+    return needed_uids, direct_map, uid_to_kab
+
+
+def _fetch_pencacah_map_pages(cfg, conn, region1_id=None, region2_id=None):
+    """Fetch Pencacah userId -> username pages from progress-users-by-role (scoped by Kab to avoid 1,000-row cap)."""
+    found = {}
+    page = 0
+    while True:
+        region_obj = {f"region{i}Id": None for i in range(1, 11)}
+        if region1_id:
+            region_obj["region1Id"] = region1_id
+        if region2_id:
+            region_obj["region2Id"] = region2_id
+        payload = {
+            "surveyPeriodId": cfg["survey_period_id"],
+            "surveyRoleId": cfg["role_pencacah_id"],
+            "size": 10,
+            "page": page,
+            "search": "",
+            "target": "TARGET_ONLY",
+            "region": region_obj,
+            "regionSummaryLevel": 6,
+        }
+        resp = curl_post_json(
+            cfg,
+            "/app/api/analytic/api/v1/user-progress/progress-users-by-role",
+            payload,
+            conn,
+            timeout=30,
+        )
+        data = resp.get("data") or {}
+        content = data.get("content") or []
+        if not content:
+            break
+        for item in content:
+            uid = str(item.get("userId") or "").strip()
+            uname = str(item.get("username") or item.get("email") or "").strip()
+            if uid and uname:
+                found[uid] = uname
+        if data.get("last") is True or len(content) < 10:
+            break
+        page += 1
+        time.sleep(random.uniform(1.0, 1.6))
+    return found, page + 1
+
+
+def load_or_refresh_pencacah_map(cfg, conn, assignments, region1_id=None, kabs=None, force_refresh=False):
+    """Maintain cached Pencacah userId -> username map so COMPLETED/SUBMITTED items stay attributed to their PPL."""
+    cache = {}
+    if os.path.exists(PENCACAH_MAP_FILE):
+        try:
+            cache = json.load(open(PENCACAH_MAP_FILE, "r", encoding="utf-8"))
+            if not isinstance(cache, dict):
+                cache = {}
+        except Exception:
+            cache = {}
+
+    needed_uids, direct_map, uid_to_kab = _extract_pencacah_uids_and_known_names(assignments)
+    updated = False
+    for uid, uname in direct_map.items():
+        if cache.get(uid) != uname:
+            cache[uid] = uname
+            updated = True
+
+    missing_uids = {uid for uid in needed_uids if not cache.get(uid)}
+    if force_refresh or missing_uids:
+        kab_by_code = {str(k["fullCode"]): str(k["id"]) for k in (kabs or []) if k.get("fullCode") and k.get("id")}
+        if force_refresh and kab_by_code:
+            target_kabs = sorted(kab_by_code.keys())
+        else:
+            target_kabs = sorted({uid_to_kab[u] for u in missing_uids if uid_to_kab.get(u) in kab_by_code})
+
+        print(
+            f"[*] Refreshing Pencacah userId->username map via progress-users-by-role "
+            f"(cached={len(cache)}, missing={len(missing_uids)}, kabs={target_kabs or 'ALL'})...",
+            flush=True,
+        )
+        total_fetched = 0
+        total_pages = 0
+        if target_kabs:
+            for kc in target_kabs:
+                found, pages = _fetch_pencacah_map_pages(cfg, conn, region1_id=region1_id, region2_id=kab_by_code[kc])
+                cache.update(found)
+                total_fetched += len(found)
+                total_pages += pages
+                updated = True
+                time.sleep(random.uniform(0.6, 1.0))
+        else:
+            found, pages = _fetch_pencacah_map_pages(cfg, conn, region1_id=region1_id)
+            cache.update(found)
+            total_fetched += len(found)
+            total_pages += pages
+            updated = True
+
+        still_missing = {uid for uid in needed_uids if not cache.get(uid)}
+        print(
+            f"[+] Pencacah map ready: {len(cache)} users cached (fetched {total_fetched} entries in {total_pages} pages, "
+            f"unresolved={len(still_missing)})",
+            flush=True,
+        )
+
+    if updated:
+        tmp_path = PENCACAH_MAP_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2, sort_keys=True)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, PENCACAH_MAP_FILE)
+    return cache
+
+
 def run_sync(conn, force=False, if_needed=False, full=False):
     cfg = sheet_writer.load_config()
     today_str = sheet_writer.now_wib().strftime("%Y-%m-%d")
@@ -967,6 +1103,10 @@ def run_sync(conn, force=False, if_needed=False, full=False):
                 if not kab_was_full:
                     all_kabs_full = False
 
+            pencacah_user_map = load_or_refresh_pencacah_map(
+                cfg, conn, fetched_assignments, region1_id=region1_id, kabs=kabs
+            )
+
             if not scoped_kabs:
                 latest_agg = fetch_aggregation(cfg, conn)
                 latest_total = sum(int(x.get("docCount") or 0) for x in (latest_agg.get("searchAggregation") or []))
@@ -978,6 +1118,7 @@ def run_sync(conn, force=False, if_needed=False, full=False):
                 "surveyPeriodId": cfg["survey_period_id"],
                 "totalAggAssignments": 0 if scoped_kabs else total_agg,
                 "assignments": fetched_assignments,
+                "pencacah_user_map": pencacah_user_map,
                 "fetched_kabs": fetched_kabs,
                 "fetched_kecs": fetched_kecs,
                 "keep_existing_other_kecs": not all_kabs_full,

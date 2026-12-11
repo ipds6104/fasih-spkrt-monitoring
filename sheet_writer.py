@@ -167,8 +167,42 @@ def sheets_request(method, url, token, body=None):
         return json.loads(raw) if raw else {}
 
 
-def parse_assignments_to_records(assignments):
-    """Aggregate raw datatable assignment objects into (Sub-SLS, user, role) records + extra statuses."""
+def _resolve_assignment_actor(a, pencacah_user_map=None):
+    """Resolve the original Pencacah (username, uid, role) even after submission/approval shifts currentUser to Pengawas."""
+    cur_username = str(a.get("currentUserUsername") or "").strip()
+    cur_uid = str(a.get("currentUserId") or "").strip()
+    cur_role = str(a.get("currentUserSurveyRoleName") or "").strip()
+    is_cur_pencacah = bool(a.get("currentUserSurveyRoleIsPencacah")) or cur_role.lower() == "pencacah"
+
+    # 1. Inspect assignmentResponsibility to preserve the Pencacah identity across SUBMITTED / COMPLETED states
+    resp_list = a.get("assignmentResponsibility") or []
+    pencacah_entries = [
+        ar for ar in resp_list
+        if isinstance(ar, dict)
+        and (
+            bool(ar.get("currentSurveyRoleIsPencacah"))
+            or str(ar.get("currentSurveyRoleName") or "").strip().lower() == "pencacah"
+        )
+    ]
+    if pencacah_entries:
+        active_entries = [ar for ar in pencacah_entries if ar.get("isActive", True)]
+        chosen = (active_entries or pencacah_entries)[-1]
+        p_uid = str(chosen.get("currentUserId") or "").strip()
+        if p_uid:
+            if is_cur_pencacah and cur_uid == p_uid and cur_username:
+                return cur_username, p_uid, "Pencacah"
+            mapped = str((pencacah_user_map or {}).get(p_uid) or "").strip()
+            if mapped:
+                return mapped, p_uid, "Pencacah"
+
+    # 2. Fallback to currentUser fields (e.g., unassigned or Pencacah UID not yet in map)
+    if not cur_username:
+        return "(Belum Assign)", cur_uid, (cur_role or "Belum Assign")
+    return cur_username, cur_uid, (cur_role or "Pencacah")
+
+
+def parse_assignments_to_records(assignments, pencacah_user_map=None):
+    """Aggregate raw datatable assignment objects into (Sub-SLS, Pencacah, role) records + extra statuses."""
     grouped = {}
     extra_statuses = set()
     for a in assignments:
@@ -183,15 +217,7 @@ def parse_assignments_to_records(assignments):
         if not code:
             continue
 
-        username = str(a.get("currentUserUsername") or "").strip()
-        uid = str(a.get("currentUserId") or "").strip()
-        role = str(a.get("currentUserSurveyRoleName") or "").strip()
-        if not username:
-            username = "(Belum Assign)"
-            if not role:
-                role = "Belum Assign"
-        elif not role:
-            role = "Pencacah"
+        username, uid, role = _resolve_assignment_actor(a, pencacah_user_map)
 
         status = str(a.get("assignmentStatusAlias") or "").strip()
         key = (code, username, uid, role)
@@ -489,7 +515,8 @@ def ingest_payload(payload):
     users = payload.get("users") or []
 
     if assignments is not None:
-        records, new_extra_cols = parse_assignments_to_records(assignments)
+        pencacah_user_map = payload.get("pencacah_user_map") or {}
+        records, new_extra_cols = parse_assignments_to_records(assignments, pencacah_user_map=pencacah_user_map)
         unique_users_count = len({r["username"] for r in records if r["username"] and r["username"] != "(Belum Assign)"})
         total_elements = int(payload.get("totalElements") or unique_users_count)
     else:

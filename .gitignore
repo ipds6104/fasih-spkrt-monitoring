@@ -5,6 +5,7 @@ cookiejar.txt
 .cookie_hash
 .vpn_state
 .keepalive_state
+pencacah_user_map.json
 last_sync.json
 sync.log
 keepalive.log
